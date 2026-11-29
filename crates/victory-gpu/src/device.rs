@@ -346,14 +346,14 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
-/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
+/// Device method 0x1c8 (`SLOT`): a graphics pipeline of native code (a pixel
+/// program and an NGG geometry program, with their registers and metadata).
+/// The title calls it (title+0x2477578) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
 /// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
+/// pipeline, silently. The calls fail as they always did, with `out` null,
+/// and the first ones log the description's words and what its first word
+/// points at. Its compute sibling, 0x218, is `pipeline::create_native_compute`.
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
@@ -363,8 +363,8 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     out: *mut This,
 ) -> HRESULT {
     use std::sync::atomic::{AtomicU32, Ordering};
-    static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
-    let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
@@ -416,9 +416,7 @@ fn dump_native(slot: usize, desc: usize, dir: &std::path::Path) {
         return;
     };
     let w = |i: usize| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap_or([0; 8]));
-    let key = if slot == 0x218 {
-        w(5)
-    } else if w(5) == 0 && w(9) == 0 {
+    let key = if w(5) == 0 && w(9) == 0 {
         w(13)
     } else {
         w(5) ^ (w(9) << 1)
@@ -439,25 +437,13 @@ fn dump_native(slot: usize, desc: usize, dir: &std::path::Path) {
             let _ = std::fs::write(sub.join("rts0.bin"), blob);
         }
     }
-    let pairs: &[usize] = if slot == 0x218 {
-        &[1, 3, 5, 7]
-    } else {
-        &[1, 3, 5, 7, 9, 11, 13, 15]
-    };
-    for &i in pairs {
+    for i in [1, 3, 5, 7, 9, 11, 13, 15] {
         let (at, size) = (w(i) as usize, w(i + 1) as usize);
         if at == 0 || size == 0 || size > 1 << 20 {
             continue;
         }
         if let Some(b) = read(at, size) {
             let _ = std::fs::write(sub.join(format!("w{i}_{size:x}.bin")), b);
-        }
-    }
-    if slot == 0x218 {
-        for i in [9usize, 10] {
-            if let Some(b) = read(w(i) as usize, 0x100) {
-                let _ = std::fs::write(sub.join(format!("p{i}.bin")), b);
-            }
         }
     }
 }
@@ -515,7 +501,7 @@ static FUNCTIONS: Table<160> = {
     f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    f[67] = pipeline::create_native_compute as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238

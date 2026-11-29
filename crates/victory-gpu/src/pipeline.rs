@@ -703,6 +703,54 @@ pub(crate) extern "system" fn create_compute_x(
     create_compute(this, desc, iid, out)
 }
 
+/// Device method 0x218's description: a compute pipeline of native code in
+/// pieces (`victory_shader::native::fspx_container`), each an address and a
+/// size. The rest (two pointers and a 64-bit hash) is not read.
+#[repr(C)]
+pub(crate) struct NativeComputeHead {
+    root: This,
+    registers: Bytecode,
+    hash: Bytecode,
+    code: Bytecode,
+    metadata: Bytecode,
+}
+
+/// Device method 0x218 `(desc, iid, out)`: a compute pipeline made of native
+/// code. As with containers, a program that does not translate leaves its
+/// dispatches out; the title has no other use for the pipeline (it went
+/// without it while this method failed).
+pub(crate) extern "system" fn create_native_compute(
+    _: This,
+    desc: *const NativeComputeHead,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    // SAFETY: the title passes a description (null is tolerated).
+    let Some(desc) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    let piece = |b: &Bytecode| {
+        // SAFETY: the title passes `size` bytes at each address.
+        (!b.code.is_null() && b.size != 0)
+            .then(|| unsafe { std::slice::from_raw_parts(b.code, b.size) })
+    };
+    let (Some(registers), Some(code), Some(metadata)) = (
+        piece(&desc.registers),
+        piece(&desc.code),
+        piece(&desc.metadata),
+    ) else {
+        return E_INVALIDARG;
+    };
+    let container = victory_shader::native::fspx_container(registers, code, metadata);
+    hand_out(
+        vec![shader("compute", &container)],
+        #[cfg(windows)]
+        None,
+        iid,
+        out,
+    )
+}
+
 /// A pipeline described as a stream: its size and the subobjects, each a
 /// type then its data, padded to 8 bytes.
 #[repr(C)]
