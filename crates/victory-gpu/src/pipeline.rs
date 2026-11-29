@@ -716,9 +716,12 @@ pub(crate) struct NativeComputeHead {
 }
 
 /// Device method 0x218 `(desc, iid, out)`: a compute pipeline made of native
-/// code. As with containers, a program that does not translate leaves its
-/// dispatches out; the title has no other use for the pipeline (it went
-/// without it while this method failed).
+/// code, made only when its program translates. Refused (`E_NOTIMPL`, as the
+/// method always answered) otherwise: the title has another way for some of
+/// these (its loading screen stayed black when one was made and its
+/// dispatches were left out).
+/// shortcut: a program that does not translate is tried again at every run
+/// (a few ms each, at the title's start); mark those in the cache if that shows.
 pub(crate) extern "system" fn create_native_compute(
     _: This,
     desc: *const NativeComputeHead,
@@ -742,6 +745,14 @@ pub(crate) extern "system" fn create_native_compute(
         return E_INVALIDARG;
     };
     let container = victory_shader::native::fspx_container(registers, code, metadata);
+    #[cfg(windows)]
+    if crate::shader_cache::host_shader(&container).is_err() {
+        if !out.is_null() {
+            // SAFETY: the title's out pointer.
+            unsafe { *out = std::ptr::null() };
+        }
+        return object::E_NOTIMPL;
+    }
     hand_out(
         vec![shader("compute", &container)],
         #[cfg(windows)]
