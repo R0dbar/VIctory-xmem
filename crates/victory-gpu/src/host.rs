@@ -3241,6 +3241,8 @@ pub(crate) mod aside;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod awake;
 pub(crate) mod image_fence;
+mod font;
+mod menu;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod panel;
@@ -7198,6 +7200,8 @@ struct Presenter {
     /// AMD frame generation, when on: `swap_chain` is then its proxy
     /// (`crate::framegen`).
     framegen: Option<crate::framegen::Presentation>,
+    /// The F1 settings menu, drawn over the picture (Dolores c9cf41a2).
+    menu: menu::Menu,
 }
 
 /// The frame rate, shown in the window's caption every second and logged every
@@ -7918,6 +7922,8 @@ impl Host {
                 crate::popwatch::take(&self.device, list, texture)
             };
             p.panel.draw(self, copy, &back, (width, height), format);
+            // The F1 settings menu, over the panel.
+            p.menu.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -7983,6 +7989,8 @@ impl Host {
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());
             }
+            // The keys pressed for the settings menu.
+            p.menu.frame();
             let presented = p.meter.record_present(p.hwnd, status);
             showing.end();
             if !presented {
@@ -8050,6 +8058,7 @@ impl Host {
                 composer: None,
                 panel: panel::Panel::new(),
                 framegen,
+                menu: menu::Menu::new(),
             })
         }
     }
