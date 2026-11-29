@@ -715,6 +715,28 @@ pub(crate) struct NativeComputeHead {
     metadata: Bytecode,
 }
 
+/// `VICTORY_NATIVE_COMPUTE`, a diagnostic to find a native compute pipeline
+/// that translates wrongly: unset, every one that translates is made;
+/// `none`, none (the method fails as it always did); else the ones whose
+/// shader hash (as logged) begins with one of these comma-separated hex
+/// prefixes, e.g. `0,1,2,3,4,5,6,7` for about half.
+fn native_compute_wanted(hash: &str) -> bool {
+    static SPEC: OnceLock<Option<String>> = OnceLock::new();
+    wanted_by(
+        SPEC.get_or_init(|| std::env::var("VICTORY_NATIVE_COMPUTE").ok())
+            .as_deref(),
+        hash,
+    )
+}
+
+fn wanted_by(spec: Option<&str>, hash: &str) -> bool {
+    spec.is_none_or(|spec| {
+        spec.split(',')
+            .map(|p| p.trim().to_ascii_lowercase())
+            .any(|p| !p.is_empty() && p != "none" && hash.starts_with(&p))
+    })
+}
+
 /// Device method 0x218 `(desc, iid, out)`: a compute pipeline made of native
 /// code, made only when its program translates. Refused (`E_NOTIMPL`, as the
 /// method always answered) otherwise: the title has another way for some of
@@ -745,14 +767,33 @@ pub(crate) extern "system" fn create_native_compute(
         return E_INVALIDARG;
     };
     let container = victory_shader::native::fspx_container(registers, code, metadata);
-    #[cfg(windows)]
-    if crate::shader_cache::host_shader(&container).is_err() {
+    let hash = blake3::hash(&container).to_hex();
+    let refused = if !native_compute_wanted(&hash) {
+        Some(2)
+    } else {
+        #[cfg(windows)]
+        let translates = crate::shader_cache::host_shader(&container).is_ok();
+        #[cfg(not(windows))]
+        let translates = true;
+        (!translates).then_some(1)
+    };
+    static COUNTS: [std::sync::atomic::AtomicU32; 3] =
+        [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+    let counted = |i: usize| COUNTS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let n = counted(refused.unwrap_or(0));
+    if n.is_power_of_two() {
+        let [made, untranslated, left_out] =
+            COUNTS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        tracing::info!(made, untranslated, left_out, "native compute pipelines (device method 0x218; VICTORY_NATIVE_COMPUTE leaves some out)");
+    }
+    if refused.is_some() {
         if !out.is_null() {
             // SAFETY: the title's out pointer.
             unsafe { *out = std::ptr::null() };
         }
         return object::E_NOTIMPL;
     }
+    tracing::debug!(hash = &hash[..16], "native compute pipeline made");
     hand_out(
         vec![shader("compute", &container)],
         #[cfg(windows)]
@@ -909,6 +950,17 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_compute_switch_picks_by_hash_prefix() {
+        let wanted = super::wanted_by;
+        assert!(wanted(None, "a3f0"), "unset: every one");
+        assert!(!wanted(Some("none"), "a3f0"));
+        assert!(!wanted(Some(""), "a3f0"));
+        assert!(wanted(Some("0,1, A"), "a3f0"));
+        assert!(!wanted(Some("0,1,b"), "a3f0"));
+        assert!(wanted(Some("a3"), "a3f0") && !wanted(Some("a4"), "a3f0"));
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
