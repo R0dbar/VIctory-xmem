@@ -1980,6 +1980,19 @@ thread_local! {
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `VICTORY_BVH_NO_HIT=1` (off by default; never with `VICTORY_BVH_BUILDER=1`):
+/// a ray-tracing node test answers "no hit" at once and reads nothing: no
+/// lookup in the directory of title memory, no node load, no fault note.
+/// Cheaper than `VICTORY_BVH_MISS`, which still looks the node up. From
+/// vnv/main ac24e23b (after fxceless/victory-fork). In the shader cache's key
+/// only when on.
+pub fn bvh_no_hit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_BVH_NO_HIT").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
+    })
+}
 /// `VICTORY_SCC_EXACT=1`: `s_min_*` and `s_max_*` set SCC when src0 is the
 /// one chosen, and `s_lshl1-4_add_u32` when the sum passes 32 bits, as the
 /// ISA has it, not "the result is not zero" (belobug ae8967c3, via
