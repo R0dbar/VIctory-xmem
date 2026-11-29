@@ -182,6 +182,17 @@ pub(crate) fn builder_bounds() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
+/// Whether every ray is taken to miss, for the runtime's sake
+/// (`VICTORY_RT_MISS=1`, legendary 45d9bd98; off by default): with the
+/// structure builder off, the title's skinning passes for the ray-tracing
+/// structures are left out (`victory-gpu`'s `skips_rt_skin`). The node test
+/// itself misses with `VICTORY_BVH_MISS=1`, which counts here too; this
+/// switch alone changes no translation.
+pub fn rt_miss() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| ["VICTORY_RT_MISS", "VICTORY_BVH_MISS"].iter().any(|k| std::env::var_os(k).is_some_and(|v| v == "1")))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
