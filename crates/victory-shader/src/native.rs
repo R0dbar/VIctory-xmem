@@ -577,8 +577,8 @@ pub(crate) fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             // The code holds its words; no user data.
             RootType::ImmediateSampler => 0,
             // Root constants (a constant buffer the root signature holds):
-            // their dwords arrive as user data themselves.
-            RootType::Constants => u32::from(u.dwords),
+            // their dwords arrive as user data themselves (counted below).
+            RootType::Constants => 1,
             _ => return Err(Malformed("an FSPX resource of an unknown root type")),
         };
         if sgprs > 0 && !layout.iter().any(|p| p.slot == u.slot) {
@@ -595,6 +595,21 @@ pub(crate) fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             used.push(u);
         }
     }
+    // Root constants fill the user data up to the next parameter's, else up
+    // to the last user SGPR (COMPUTE_PGM_RSRC2 bits 1-5); their record's
+    // dword count is a descriptor's (4), not theirs. Past that the hardware's
+    // registers follow (the group id).
+    let rsrc2 = u32_at(packet, PACKET_RSRC2)?;
+    let starts: Vec<u32> = layout.iter().map(|p| u32::from(p.user_data)).collect();
+    for p in layout.iter_mut().filter(|p| p.root == RootType::Constants) {
+        let first = u32::from(p.user_data);
+        let end = starts.iter().copied().filter(|&s| s > first).min();
+        p.sgprs = end
+            .unwrap_or((rsrc2 >> 1) & 0x1f)
+            .checked_sub(first)
+            .filter(|&n| n > 0)
+            .ok_or(Malformed("FSPX root constants past the user data"))?;
+    }
     Ok(NativeProgram {
         stage: HwStage::Cs,
         wave64,
@@ -602,7 +617,7 @@ pub(crate) fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         layout,
         used,
         io: StageIo::Cs(ComputeIo {
-            rsrc2: u32_at(packet, PACKET_RSRC2)?,
+            rsrc2,
             threads: [threads(0)?, threads(1)?, threads(2)?],
         }),
         code: code.to_vec(),
@@ -915,13 +930,16 @@ mod tests {
             registers[0x0c + 2 * i..0x0e + 2 * i].copy_from_slice(&n.to_le_bytes());
         }
         registers[0x14] = 3; // RSRC1: 4 VGPR granules
+        registers[0x18] = 6 << 1; // RSRC2: 6 user SGPRs
         let code = [0x00, 0x00, 0x81, 0xbf, 0x00, 0x00, 0x81, 0xbf]; // s_endpgm x2
         let mut metadata = Vec::new();
         for word in [0x403u32, 0, 2, 0, 0] {
             metadata.extend_from_slice(&word.to_le_bytes());
         }
         metadata.extend_from_slice(&[0x40, 4, 1, 0]);
-        // Four root constants (a CBV, root type 0) from user dword 5, root slot 1.
+        // Root constants (a CBV, root type 0) from user dword 5, root slot 1;
+        // the record's 4 is a descriptor's dword count: one constant (s5), as
+        // the 6 user SGPRs end there.
         let mut constants = [0u8; FSPX_RECORD];
         constants[0] = 0x41;
         constants[4] = 2;
@@ -940,7 +958,7 @@ mod tests {
         assert!(matches!(&p.io, StageIo::Cs(io) if io.threads == [8, 4, 1]));
         assert_eq!(p.layout.len(), 1);
         let rp = &p.layout[0];
-        assert_eq!((rp.root, rp.sgprs, rp.user_data, rp.slot), (RootType::Constants, 4, 5, 1));
+        assert_eq!((rp.root, rp.sgprs, rp.user_data, rp.slot), (RootType::Constants, 1, 5, 1));
         assert!(p.used.is_empty(), "root constants have no descriptor");
     }
 
