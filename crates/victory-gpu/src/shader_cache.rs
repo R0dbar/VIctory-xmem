@@ -105,6 +105,7 @@ fn build() -> [u8; 32] {
             "VICTORY_VIEW_IDENTITY",
             "VICTORY_SCC_EXACT",
             "VICTORY_BVH_NO_HIT",
+            "VICTORY_D16_BITS",
             "VICTORY_BVH_MISS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
