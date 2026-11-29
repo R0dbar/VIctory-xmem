@@ -144,7 +144,10 @@ pub fn run(
                 println!("{count} of {}, {:.0} s", all.len(), elapsed.as_secs_f64());
             }
             drop(state);
-            if native.is_none() {
+            // One with no host pipeline was left out (by the run's switches)
+            // or refused: not done, so that a warm with other switches
+            // still makes it.
+            if native.is_none() && there {
                 let _ = writeln!(lock(&done_out), "{} {}", stamp(n), keys[n]);
             }
         },
