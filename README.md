@@ -36,6 +36,7 @@ Settings go after the mode, or in `run.conf`:
 | `VICTORY_OUTPUT=2560x1440` | Render size |
 | `VICTORY_BVH_BUILDER=1` | Ray tracing |
 | `VICTORY_FSR_4K=performance` | FSR 4 to 4K, after `AMDXCFFX64=<amdxcffx64.dll or the Adrenalin installer> ./setup.sh fsr4` |
+| `VICTORY_NATIVE_COMPUTE=0,1,2,3,4,5,6,7` | Native compute pipelines the title asks for whose shader hash begins with these hex digits (none by default: with all of them the picture goes grey) |
 | `MUTE=1` | No sound |
 
 ## Patches

@@ -715,11 +715,12 @@ pub(crate) struct NativeComputeHead {
     metadata: Bytecode,
 }
 
-/// `VICTORY_NATIVE_COMPUTE`, a diagnostic to find a native compute pipeline
-/// that translates wrongly: unset, every one that translates is made;
-/// `none`, none (the method fails as it always did); else the ones whose
-/// shader hash (as logged) begins with one of these comma-separated hex
-/// prefixes, e.g. `0,1,2,3,4,5,6,7` for about half.
+/// `VICTORY_NATIVE_COMPUTE`: which native compute pipelines that translate
+/// are made, by comma-separated hex prefixes of their shader hash (as
+/// logged), e.g. `0,1,2,3,4,5,6,7` for about half. Unset (or `none`), none:
+/// the method fails as it always did. Not every one by default: with all of
+/// them the picture went grey (one translates wrongly; not found yet), while
+/// that half showed better light than none.
 fn native_compute_wanted(hash: &str) -> bool {
     static SPEC: OnceLock<Option<String>> = OnceLock::new();
     wanted_by(
@@ -730,7 +731,7 @@ fn native_compute_wanted(hash: &str) -> bool {
 }
 
 fn wanted_by(spec: Option<&str>, hash: &str) -> bool {
-    spec.is_none_or(|spec| {
+    spec.is_some_and(|spec| {
         spec.split(',')
             .map(|p| p.trim().to_ascii_lowercase())
             .any(|p| !p.is_empty() && p != "none" && hash.starts_with(&p))
@@ -953,7 +954,7 @@ mod tests {
     #[test]
     fn native_compute_switch_picks_by_hash_prefix() {
         let wanted = super::wanted_by;
-        assert!(wanted(None, "a3f0"), "unset: every one");
+        assert!(!wanted(None, "a3f0"), "unset: none");
         assert!(!wanted(Some("none"), "a3f0"));
         assert!(!wanted(Some(""), "a3f0"));
         assert!(wanted(Some("0,1, A"), "a3f0"));
