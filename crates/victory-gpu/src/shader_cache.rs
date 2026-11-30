@@ -88,7 +88,26 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&FORMAT.to_le_bytes());
         bytes.extend_from_slice(&limit.to_le_bytes());
         // So are the switches of the ray tracing structures.
-        for name in ["VICTORY_BVH_FENCES", "VICTORY_BVH_BOUNDS"] {
+        for name in [
+            "VICTORY_BVH_FENCES",
+            "VICTORY_BVH_BOUNDS",
+            "VICTORY_PACK16",
+            "VICTORY_ASSUME_DESCRIPTOR_STRIDE",
+            "VICTORY_NAN_GUARD",
+            "VICTORY_D1_LOOSE",
+            "VICTORY_NULL_VIEW",
+            "VICTORY_NULL_GUARD_PROOF",
+            "VICTORY_DEAD_DESCRIPTOR_JOINS",
+            "VICTORY_DEAD_MARKERS",
+            "VICTORY_PARTIAL_IMAGE_STORES",
+            "VICTORY_GATHER_LEVEL_CONST",
+            "VICTORY_FRONT_FACE_FLOAT",
+            "VICTORY_VIEW_IDENTITY",
+            "VICTORY_SCC_EXACT",
+            "VICTORY_BVH_NO_HIT",
+            "VICTORY_D16_BITS",
+            "VICTORY_BVH_MISS",
+        ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
             if let Some(value) = std::env::var_os(name) {
@@ -153,6 +172,9 @@ struct Translate<'a, F> {
     /// The build of the translator, written into the entry.
     source: &'a str,
     ran: AtomicBool,
+    /// What the last conversion made, for the caller when its entry could
+    /// not be written (Vertex f31db60c).
+    made: std::sync::Mutex<Option<HostShader>>,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<'_, F> {
@@ -166,7 +188,9 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
-        Ok(encode(&shader, self.source))
+        let entry = encode(&shader, self.source);
+        *self.made.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
+        Ok(entry)
     }
 }
 
@@ -180,6 +204,12 @@ fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
     }
     if victory_shader::emit::ray_probe::applies_to(container) {
         key = blake3::derive_key(victory_shader::emit::ray_probe::REVISION, build);
+    }
+    if victory_shader::emit::loop_probe::tags() {
+        key = blake3::derive_key("victory fault tags 2", build);
+    }
+    if victory_shader::emit::loop_probe::applies_to(container) {
+        key = blake3::derive_key(&victory_shader::emit::loop_probe::revision(), build);
     }
     if victory_shader::emit::blank::applies_to(container) {
         key = blake3::derive_key(&victory_shader::emit::blank::revision(), build);
@@ -198,6 +228,7 @@ pub(crate) fn on_disk(build: &[u8; 32], container: &[u8]) -> bool {
         translate: |_: &[u8]| Err(String::new()),
         source: SOURCE,
         ran: AtomicBool::new(false),
+        made: std::sync::Mutex::new(None),
     };
     let input = shader_input(build, container);
     let path = cache.path_for(&victory_pipeline::CacheKey::new(&key, &input));
@@ -245,12 +276,28 @@ fn cached_by(
         translate,
         source,
         ran: AtomicBool::new(false),
+        made: std::sync::Mutex::new(None),
     };
     let mut old: Option<HostShader> = None;
     for _ in 0..3 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
+        let path = match cache.get_or_convert(&converter, &input) {
+            Ok(path) => path,
+            Err(e) => {
+                // The translator made it but the entry could not be written
+                // (a full disk, a locked entry): the translation still goes
+                // to the caller, so its pipeline is made (Vertex f31db60c).
+                let made = converter.made.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let Some(shader) = made else {
+                    return Err(format!("{e:#}"));
+                };
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(error = %format_args!("{e:#}"), "shader cache write failed; the translation in memory is used");
+                }
+                MISSES.fetch_add(1, Ordering::Relaxed);
+                return Ok(shader);
+            }
+        };
         if let Some((shader, made_by)) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
             let ran = converter.ran.load(Ordering::Relaxed);
             if !ran && made_by != source.as_bytes() {
@@ -298,8 +345,13 @@ const STAGES: [HwStage; 8] = [
     HwStage::Cs,
 ];
 
+const VERTEX_TABLE_CODE: u32 = 0xFFFF_0001;
+const VERTEX_OFFSET_CODE: u32 = 0xFFFF_0002;
+
 fn root_code(r: RootType) -> u32 {
     match r {
+        RootType::VertexBufferTable => VERTEX_TABLE_CODE,
+        RootType::VertexOffset => VERTEX_OFFSET_CODE,
         RootType::Constants => 0,
         RootType::Descriptor => 1,
         RootType::Table => 2,
@@ -312,6 +364,8 @@ fn root_code(r: RootType) -> u32 {
 
 fn root_type(code: u32) -> RootType {
     match code {
+        VERTEX_TABLE_CODE => RootType::VertexBufferTable,
+        VERTEX_OFFSET_CODE => RootType::VertexOffset,
         0 => RootType::Constants,
         1 => RootType::Descriptor,
         2 => RootType::Table,

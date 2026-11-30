@@ -402,9 +402,14 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
-        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.retain(|&(_, _, h)| h != at);
-        crate::port_descriptors::let_go(self.start);
+        {
+            let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+            heaps.retain(|&(_, _, h)| h != at);
+            crate::port_descriptors::let_go(self.start);
+        }
+        // Out of the list, no round or mirror finds this heap's cells any more: they are
+        // given back outside the lock.
+        crate::records::release_heap(&self.named);
     }
 }
 
@@ -966,14 +971,58 @@ static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
 #[cfg(windows)]
 static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
+/// Whether [`MADE_LATE`] may have entries, so [`make_waiting`] skips locking
+/// on submissions that created no host texture copies.
+#[cfg(windows)]
+static MADE_LATE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn push_made_late(
+    list: &std::sync::Mutex<Vec<usize>>,
+    pending: &std::sync::atomic::AtomicBool,
+    resource: usize,
+) {
+    let mut made = list.lock().unwrap_or_else(|e| e.into_inner());
+    made.push(resource);
+    pending.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(windows)]
+fn take_made_late(
+    list: &std::sync::Mutex<Vec<usize>>,
+    pending: &std::sync::atomic::AtomicBool,
+) -> Vec<usize> {
+    if !pending.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut guard = list.lock().unwrap_or_else(|e| e.into_inner());
+    pending.store(false, std::sync::atomic::Ordering::Release);
+    std::mem::take(&mut *guard)
+}
+
 /// Title texture `resource` was given its host copy (called under that
 /// texture's own lock: nothing else is locked here).
 #[cfg(windows)]
 pub(crate) fn texture_made(resource: usize) {
-    MADE_LATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(resource);
+    push_made_late(&MADE_LATE, &MADE_LATE_PENDING, resource);
+}
+
+#[cfg(windows)]
+fn take_waiting_for(
+    waiting: &mut std::collections::BTreeMap<usize, Vec<u64>>,
+    mut made: Vec<usize>,
+) -> Vec<(usize, Vec<u64>)> {
+    made.sort_unstable();
+    made.dedup();
+    let mut out = Vec::new();
+    for resource in made {
+        if let Some(handles) = waiting.remove(&resource)
+            && !handles.is_empty()
+        {
+            out.push((resource, handles));
+        }
+    }
+    out
 }
 
 /// The slot at `handle` was written with a view of texture `resource`,
@@ -991,7 +1040,22 @@ fn wait_for(resource: usize, handle: u64) {
         }
         slots.len() > MOST
     };
-    if many {
+    // A small texture written through unordered access alone may be taken
+    // from the heap by index only, by the programs that write it and those
+    // that read it: no list would ever name it, and the slot would wait for
+    // ever (`crate::resource::made_with_its_view`).
+    static UNORDERED_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = !many && crate::resource::made_with_its_view(resource as This);
+    if now {
+        let n = UNORDERED_NOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                n,
+                "host copies made for small unordered-access textures when their views were written into the view heap, since the start (VICTORY_UNORDERED_NOW_KB)"
+            );
+        }
+    }
+    if many || now {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
     } else if !crate::resource::host_waits(resource as This) {
@@ -1006,25 +1070,36 @@ fn wait_for(resource: usize, handle: u64) {
 /// the thread that submits: a slot is read when a list runs.
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
-    let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
-    for resource in made {
-        let handles = WAITING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&resource);
-        for handle in handles.into_iter().flatten() {
+    let made = take_made_late(&MADE_LATE, &MADE_LATE_PENDING);
+    if made.is_empty() {
+        return;
+    }
+    let pending = {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        take_waiting_for(&mut waiting, made)
+    };
+    if pending.is_empty() {
+        return;
+    }
+    // (The heap stays while the lock is held: `mirror`.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut cached_heap: Option<(u64, u64, usize)> = None;
+    for (resource, handles) in pending {
+        for handle in handles {
             // Only if the slot still holds a view of that texture: the
             // title may have written it since (and a view of another
             // texture without a host copy must go on waiting).
             // (Looked up first: the handle is read only while its heap is
             // there.)
-            // (The heap stays while the lock is held: `mirror`.)
-            let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-            let Some(&(_, _, at)) = heaps
-                .iter()
-                .find(|&&(start, end, _)| (start..end).contains(&handle))
-            else {
-                continue;
+            let at = match cached_heap {
+                Some((start, end, at)) if (start..end).contains(&handle) => at,
+                _ => {
+                    let Some(&(start, end, at)) = heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle)) else {
+                        continue;
+                    };
+                    cached_heap = Some((start, end, at));
+                    at
+                }
             };
             // SAFETY: a registered heap, live while the lock is held.
             let heap = unsafe { &*(at as *const Heap) };
@@ -1075,12 +1150,6 @@ pub(crate) fn put_record(handle: u64, words: [u32; 4]) {
 #[cfg(windows)]
 pub(crate) fn constant_record(address: u64, size: u32) -> Option<[u32; 2]> {
     constant_words(address, size)
-}
-
-#[cfg(windows)]
-pub(crate) fn put_record_view(handle: u64, slot: u32) {
-    let at = handle + 12;
-    unsafe { (at as *mut u32).write_unaligned(slot) };
 }
 
 #[cfg(windows)]
@@ -1223,10 +1292,9 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
-    if let Some([lo, hi, size, _]) = words(desc) {
-        let address = u64::from(lo) | u64::from(hi) << 32;
-        record(handle, View::Constant(address, size));
-    }
+    let [lo, hi, size, _] = words(desc).unwrap_or_default();
+    let address = u64::from(lo) | u64::from(hi) << 32;
+    record(handle, View::Constant(address, size));
 }
 
 /// Device method.
@@ -1475,6 +1543,39 @@ extern "system" fn desc(this: This, out: *mut HeapDesc) {
         // SAFETY: checked non-null; the title passes room for a description.
         unsafe { out.write(heap(this).desc) };
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn take_waiting_for_dedups_and_batches_removals() {
+        let mut waiting = std::collections::BTreeMap::new();
+        waiting.insert(10usize, vec![100u64, 104]);
+        waiting.insert(20usize, vec![]);
+        waiting.insert(30usize, vec![300u64]);
+        waiting.insert(40usize, vec![400u64]);
+
+        let taken = take_waiting_for(&mut waiting, vec![30, 10, 30, 20, 99, 10]);
+        assert_eq!(taken, vec![(10, vec![100, 104]), (30, vec![300])]);
+        assert!(!waiting.contains_key(&10));
+        assert!(!waiting.contains_key(&20));
+        assert!(!waiting.contains_key(&30));
+        assert_eq!(waiting.get(&40), Some(&vec![400]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn take_made_late_fast_paths_when_clear_and_clears_pending_when_drained() {
+        let list = std::sync::Mutex::new(vec![0x1111usize]);
+        let pending = std::sync::atomic::AtomicBool::new(false);
+        // Fast path skips the mutex when `pending` is false.
+        assert!(take_made_late(&list, &pending).is_empty());
+        assert_eq!(list.lock().unwrap().len(), 1);
+
+        push_made_late(&list, &pending, 0x2222);
+        assert!(pending.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(take_made_late(&list, &pending), vec![0x1111, 0x2222]);
+        assert!(!pending.load(std::sync::atomic::Ordering::Acquire));
+        assert!(take_made_late(&list, &pending).is_empty());
+    }
 }
 /// The same address for the CPU and the GPU start.
 extern "system" fn start(this: This) -> u64 {
@@ -1506,6 +1607,17 @@ mod tests {
     fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
+    }
+
+    #[test]
+    fn a_null_cbv_overwrites_the_previous_descriptor() {
+        let mut slot = [0u64; 4];
+        let handle = slot.as_mut_ptr() as u64;
+        create_cbv(std::ptr::null(), &[0x1000, 0, 256, 0], handle);
+        assert_eq!(view(handle), Some(View::Constant(0x1000, 256)));
+
+        create_cbv(std::ptr::null(), std::ptr::null(), handle);
+        assert_eq!(view(handle), Some(View::Constant(0, 0)));
     }
 
     #[test]

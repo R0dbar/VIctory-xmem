@@ -504,6 +504,74 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
+/// Debugging aid (`VICTORY_STEP_OVER=<hex offset>,...`): title breakpoints
+/// at these image offsets are stepped over instead of ending the run, with
+/// how often each was hit. Grand Theft Auto VI 1.0.2.1's pool allocates trap
+/// on an empty pool right before returning NULL (`+0x5149aec`, `+0x63966f`,
+/// #698): stepped over, the allocation fails and the title goes on.
+#[cfg(feature = "scripted")]
+static STEP_OVER: std::sync::LazyLock<Vec<(usize, std::sync::atomic::AtomicU64)>> =
+    std::sync::LazyLock::new(|| {
+        std::env::var("VICTORY_STEP_OVER")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|s| {
+                let s = s.trim().trim_start_matches('+').trim_start_matches("0x");
+                usize::from_str_radix(s, 16).ok()
+            })
+            .map(|offset| (offset, std::sync::atomic::AtomicU64::new(0)))
+            .collect()
+    });
+
+/// Whether the breakpoint being dispatched is one listed in
+/// `VICTORY_STEP_OVER`; if so the thread resumes after it.
+///
+/// # Safety
+/// `info` comes from the system, for an exception being dispatched.
+#[cfg(feature = "scripted")]
+unsafe fn step_over(info: *mut EXCEPTION_POINTERS) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let list = &*STEP_OVER;
+    if list.is_empty() {
+        return false;
+    }
+    // SAFETY: the system passes valid exception pointers.
+    let record = unsafe { &*(*info).ExceptionRecord };
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT {
+        return false;
+    }
+    let at = record.ExceptionAddress as usize;
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+    let mut region: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let size = size_of::<MEMORY_BASIC_INFORMATION>();
+    // SAFETY: a query of our own address space into a local structure.
+    if unsafe { VirtualQuery(at as *const _, &mut region, size) } != size || region.Type != MEM_IMAGE {
+        return false;
+    }
+    let offset = at - region.AllocationBase as usize;
+    let Some((_, count)) = list.iter().find(|(o, _)| *o == offset) else {
+        return false;
+    };
+    // SAFETY: `at` lies in a mapped image region (queried above).
+    if unsafe { *(at as *const u8) } != 0xCC {
+        return false;
+    }
+    // SAFETY: the faulting thread's context, for the exception being dispatched.
+    let ctx = unsafe { &mut *(*info).ContextRecord };
+    if ctx.Rip as usize == at {
+        ctx.Rip += 1;
+    }
+    let n = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 3 || n.is_power_of_two() {
+        tracing::warn!(
+            offset = format_args!("{offset:#x}"),
+            n,
+            "stepped over the title's breakpoint (VICTORY_STEP_OVER): the code behind it goes on"
+        );
+    }
+    true
+}
+
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passes valid exception pointers.
@@ -516,6 +584,11 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    #[cfg(feature = "scripted")]
+    // SAFETY: as above.
+    if unsafe { step_over(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.
@@ -550,6 +623,37 @@ unsafe fn instruction_bytes(at: usize) -> String {
     let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, n) };
     let hex: Vec<_> = bytes.iter().map(|b| format!("{b:02x}")).collect();
     hex.join(" ")
+}
+
+/// Whether the instruction at `at` writes to the fixed address 0 (`mov
+/// [0], imm` or `mov [0], reg`), how a title crashes on purpose so that its
+/// own crash handler writes a report: its watchdog or a fatal error, not a
+/// null pointer.
+///
+/// # Safety
+/// `at`'s page is readable.
+unsafe fn writes_fixed_zero(at: usize) -> bool {
+    let n = (0x1000 - (at & 0xfff)).min(15);
+    // SAFETY: `n` bytes from `at` stay inside its page, which the caller
+    // says is readable.
+    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, n) };
+    is_mov_to_fixed_zero(bytes)
+}
+
+/// `bytes` start with a `mov` (88, 89, c6, c7, after operand-size and REX
+/// prefixes) whose operand is the absolute address 0: ModRM mod 00 rm 100,
+/// SIB 25 (no base, no index), then a 32-bit displacement of 0.
+fn is_mov_to_fixed_zero(bytes: &[u8]) -> bool {
+    let prefixes = bytes
+        .iter()
+        .take_while(|&&b| b == 0x66 || (0x40..=0x4f).contains(&b))
+        .count();
+    match bytes.get(prefixes..prefixes + 7) {
+        Some([op, modrm, 0x25, 0, 0, 0, 0]) => {
+            matches!(op, 0x88 | 0x89 | 0xc6 | 0xc7) && modrm & 0xc7 == 0x04
+        }
+        _ => false,
+    }
 }
 
 /// MSVC's code for a C++ `throw`, and its magic first parameter.
@@ -631,6 +735,15 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         code as u32,
         locate(at)
     ));
+    // SAFETY: the CPU fetched the instruction at `at` to run it.
+    if code == EXCEPTION_ACCESS_VIOLATION && p[0] == 1 && p[1] == 0 && unsafe { writes_fixed_zero(at) } {
+        line(
+            "  (the instruction itself names address 0: the title stops itself here on purpose, \
+             from its watchdog or a fatal error, not through a null pointer; what it was waiting \
+             for is in its other threads and in the lines before)"
+                .into(),
+        );
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,
@@ -921,6 +1034,25 @@ mod tests {
         let captured = capture_frames();
         std::hint::black_box(&captured);
         captured
+    }
+
+    #[test]
+    fn a_mov_to_the_fixed_address_zero_is_told_from_other_writes() {
+        // mov dword ptr [0], 0 (a title's watchdog), then int3
+        assert!(is_mov_to_fixed_zero(&[0xc7, 0x04, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0xcc]));
+        // mov qword ptr [0], 1
+        assert!(is_mov_to_fixed_zero(&[0x48, 0xc7, 0x04, 0x25, 0, 0, 0, 0, 1, 0, 0, 0]));
+        // mov byte ptr [0], 0 / mov [0], eax
+        assert!(is_mov_to_fixed_zero(&[0xc6, 0x04, 0x25, 0, 0, 0, 0, 0]));
+        assert!(is_mov_to_fixed_zero(&[0x89, 0x04, 0x25, 0, 0, 0, 0]));
+        // through a register: mov dword ptr [rax], 0
+        assert!(!is_mov_to_fixed_zero(&[0xc7, 0x00, 0, 0, 0, 0]));
+        // a fixed address other than 0: mov dword ptr [0x10], 0
+        assert!(!is_mov_to_fixed_zero(&[0xc7, 0x04, 0x25, 0x10, 0, 0, 0, 0, 0, 0, 0]));
+        // rip-relative: mov dword ptr [rip+0], 0
+        assert!(!is_mov_to_fixed_zero(&[0xc7, 0x05, 0, 0, 0, 0, 0, 0, 0, 0]));
+        // cut short (the page ends)
+        assert!(!is_mov_to_fixed_zero(&[0xc7, 0x04, 0x25, 0, 0]));
     }
 
     #[test]

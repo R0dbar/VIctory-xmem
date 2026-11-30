@@ -76,7 +76,7 @@ pub(crate) fn parse_output(spec: &str) -> Option<(u32, u32)> {
 /// Tested at 1.0 (run res-4); below 2/3 the title's largest render size
 /// (+0x94, max(2/3, scale)) stays at 2/3. `None` if unset or out of range
 /// (said why).
-pub(crate) fn asked_render_scale() -> Option<f32> {
+pub fn asked_render_scale() -> Option<f32> {
     let spec = std::env::var("VICTORY_RENDER_SCALE").ok()?;
     let scale = parse_render_scale(&spec);
     if scale.is_none() {
@@ -285,6 +285,30 @@ pub(crate) fn picker_code(kind: u32) -> Vec<u8> {
     c
 }
 
+/// +0x23cf620, the handler +0x23cf6f7 installs around the wait that follows
+/// it (`lea rcx, [+0x23cf620] ; call +0x22161f0`, the old handler put back
+/// behind the wait; it is the only reference to it): it decodes and logs the
+/// title's error tag ("Unsignaled CrossQueueBarrier" in the crash log), then
+/// faults on purpose with a store to address 0. On this layer the wait can
+/// pass the title's limit when a frame is slow (runs 62 and 64: THIN off,
+/// renderer ports off), and the title ended. With the store gone the handler
+/// logs and returns, and the wait goes on (`VICTORY_TITLE_WATCHDOG=1`: the
+/// title's store kept).
+pub const WATCHDOG: Site = Site {
+    at: 0x23cf683,
+    what: "the title's hang handler's store to address 0",
+    bytes: &[0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d], // mov dword [0], 4D8BD421h
+};
+
+/// What goes at [`WATCHDOG`]: eleven bytes of no-op (a 9-byte and a 2-byte `nop`).
+pub const WATCHDOG_CODE: [u8; 11] = [0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x90];
+
+/// Whether the title's hang handler keeps its store to address 0
+/// (`VICTORY_TITLE_WATCHDOG=1`; by default it is taken out).
+pub fn title_watchdog_kept() -> bool {
+    std::env::var_os("VICTORY_TITLE_WATCHDOG").is_some_and(|v| v == "1")
+}
+
 /// Compares `site`'s bytes in the image of `size` bytes at `base`.
 ///
 /// # Safety
@@ -312,19 +336,33 @@ pub(crate) unsafe fn matches(base: usize, size: usize, site: &Site) -> Patched {
 /// # Safety
 /// The image stays mapped and no thread runs its code yet.
 #[cfg(windows)]
-pub(crate) unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patched {
+pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patched {
+    // SAFETY: the caller's promise.
+    unsafe { write_at(base, size, site.at, site.bytes, code) }
+}
+
+/// Writes `code` at image offset `at` if the `stock` bytes are there.
+///
+/// # Safety
+/// The image of `size` bytes at `base` stays mapped and no thread runs its
+/// code yet.
+#[cfg(windows)]
+pub unsafe fn write_at(base: usize, size: usize, at: usize, stock: &[u8], code: &[u8]) -> Patched {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if code.len() > site.bytes.len() {
+    if code.len() > stock.len() {
         return Patched::Failed("replacement longer than the bytes compared");
     }
-    // SAFETY: the caller's promise.
-    let found = unsafe { matches(base, size, site) };
-    if found != Patched::Done {
-        return found;
+    if at.checked_add(stock.len()).is_none_or(|end| end > size) {
+        return Patched::Failed("outside the image");
     }
-    let at = base + site.at;
+    // SAFETY: inside the mapped image (checked above).
+    let there = unsafe { std::slice::from_raw_parts((base + at) as *const u8, stock.len()) };
+    if there != stock {
+        return Patched::Differs;
+    }
+    let at = base + at;
     let mut old = 0;
     // SAFETY: inside the image (checked); made writable for this and put
     // back; nothing runs it yet.
@@ -342,20 +380,29 @@ pub(crate) unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -
 /// Applies what the switches ask for; a line each in the log and on
 /// standard output.
 ///
+/// `native_size`: any-size output was patched in (`VICTORY_OUTPUT_SIZE` and
+/// the others, apps/victory `native_size`), which already set the output and
+/// the own upscaler's scale; `VICTORY_OUTPUT` and `VICTORY_RENDER_SCALE` are
+/// not applied again.
+///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
 #[cfg(windows)]
-pub unsafe fn apply_asked(base: usize, size: usize) {
+pub unsafe fn apply_asked(base: usize, size: usize, native_size: bool) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     let output = asked_output();
-    if let Some((w, h)) = output {
+    if native_size {
+        if std::env::var_os("VICTORY_OUTPUT").is_some() {
+            println!("resolution: VICTORY_OUTPUT left out, the output size patch sets the output");
+        }
+    } else if let Some((w, h)) = output {
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
         if (w, h) != (3840, 2160) {
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
         }
     }
-    if let Some(s) = asked_render_scale() {
+    if let Some(s) = asked_render_scale().filter(|_| !native_size) {
         asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
     }
     let mut upscaler = asked_upscaler();
@@ -374,6 +421,9 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
     if let Some(kind) = upscaler {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
+    }
+    if !title_watchdog_kept() {
+        asked.push((&WATCHDOG, WATCHDOG_CODE.to_vec(), "logs and returns".to_owned()));
     }
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.

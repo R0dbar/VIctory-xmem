@@ -67,12 +67,20 @@ fn reflect_in() -> &'static [String] {
     SET.get_or_init(|| {
         let text = std::env::var("VICTORY_AMBIENT_REFLECT_IN")
             .unwrap_or_else(|_| "CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha".into());
-        let names: Vec<String> = text
+        let mut names: Vec<String> = text
             .split(',')
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .map(str::to_owned)
             .collect();
+        // `VICTORY_REFLECT_SCREEN=1` (legendary 021b06ee, after Trexies'
+        // Whiplash floor patch): the screen-space resolve is held too, here
+        // as a named resolve (its reflections are at (1, 128)).
+        if std::env::var_os("VICTORY_REFLECT_SCREEN").is_some_and(|v| v == "1")
+            && !names.iter().any(|n| n == "CS_ResolveScreenSpace")
+        {
+            names.push("CS_ResolveScreenSpace".to_owned());
+        }
         if !names.is_empty() && reflect_cap() > 0.0 && set() != Set::Off {
             tracing::info!(
                 cap = reflect_cap(),
@@ -235,6 +243,14 @@ fn bounds() -> (f32, f32) {
         Some(b) if crate::pipeline::builder_runs() => (b.least, b.most),
         _ => {
             let most = *MOST.get_or_init(|| {
+                // `VICTORY_AMBIENT_KEEP=0` (legendary 9dd301ab, from Dolores via
+                // OP-lite e5e7120e): what the resolve left is not kept at all
+                // (without rays its inputs are never written and it holds
+                // whatever their memory did: magenta on blinds and lampshades
+                // lit from behind).
+                if std::env::var_os("VICTORY_AMBIENT_KEEP").is_some_and(|v| v == "0") {
+                    return 0.0;
+                }
                 std::env::var("VICTORY_AMBIENT_MOST")
                     .ok()
                     .and_then(|v| v.trim().parse::<f32>().ok())
@@ -394,6 +410,26 @@ fn filter() -> f32 {
     })
 }
 
+/// `VICTORY_AMBIENT_FLOOR=<level>` (unset or 0: none): the least indirect
+/// diffuse light the estimate leaves, for rooms that stay black without rays.
+/// High levels light the night like day and make the exposure darken screens.
+fn floor_level() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_FLOOR").unwrap_or_default();
+        let level = set
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        if level > 0.0 {
+            tracing::info!(level, "the stand-in keeps a least indirect light (VICTORY_AMBIENT_FLOOR)");
+        }
+        level
+    })
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -410,7 +446,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=18, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -421,7 +457,7 @@ cbuffer Set : register(b0) {
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; uint probe;
     float jump; float fresh; float dt; float least;
-    float filter;
+    float filter; float floor_level;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -721,6 +757,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    // A minimum for dark rooms (VIctory-LITE), shaded in creases like the rest.
+    if (floor_level > 0.0) {
+        found = max(found, float3(1.0, 0.98, 0.94) * floor_level * open);
+    }
     float3 was = unpack(light[p]);
     // Filter magenta, green, or electric-blue garbage probes left by uninitialized/corrupted memory on AMD.
     if (is_garbage_probe(was)) was = 0.0;
@@ -730,7 +770,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // For `fresh` seconds after the light around jumped (a new room) the
     // title's leftover counts for no more than the estimate, then up to
     // `most` times it again: its history holds the place before.
-    float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
+    float bound = fresh > 0.0 && most > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
     float top = max(dot(found, LUMA) * bound, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
@@ -943,7 +983,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.stats);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 17];
+    let mut words = [0u32; 18];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -963,6 +1003,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
     words[16] = filter().to_bits();
+    words[17] = floor_level().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -970,7 +1011,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 18, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());

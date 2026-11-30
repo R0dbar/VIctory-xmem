@@ -56,15 +56,19 @@ pub fn run(
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
+    // `VICTORY_DPI_AWARE=1`: per-monitor DPI aware before any window exists.
+    victory_hle::modules::lifecycle::pixels_one_for_one();
     let cfg = victory_core::Config::load()?;
     let fsr = fsr_4k::FsrPreset::requested()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
-    match victory_game::identify(&hash) {
-        Some(build) => println!("build          {} ({hash})", build.label),
-        None => println!("build          unknown ({hash})"),
-    }
+    let label = match victory_game::identify(&hash) {
+        Some(build) => format!("{} ({hash})", build.label),
+        None => format!("unknown ({hash})"),
+    };
+    println!("build          {label}");
+    victory_hle::modules::d3d12x::use_frametime_dump(cfg.cache_dir.join("frametime.csv"), label);
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
@@ -90,6 +94,27 @@ pub fn run(
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
+        // VICTORY_FIDELITYFX_HOST=1: the PC upscaler serves the title's own
+        // FidelityFX profile too, not only FSR 4K.
+        if std::env::var_os("VICTORY_FIDELITYFX_HOST").is_some_and(|v| v == "1")
+            && let Some(dir) = cfg.fidelityfx_dir.as_deref()
+        {
+            victory_hle::modules::fidelityfx::use_host_dir(dir)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("loading the PC upscaler from {}", dir.display()))?;
+        }
+        // `VICTORY_FIDELITYFX_FRAMEGEN=1`: the host's FidelityFX serves the
+        // title's upscale for the runtime's frame generation (off without).
+        if victory_hle::modules::fidelityfx::frame_generation_requested() {
+            match cfg.fidelityfx_dir.as_deref() {
+                Some(dir) => {
+                    if let Err(why) = victory_hle::modules::fidelityfx::use_host_dir_for_frame_generation(dir) {
+                        tracing::warn!(folder = %dir.display(), "FidelityFX frame generation: {why}; off, the title's own upscaler runs");
+                    }
+                }
+                None => tracing::warn!("VICTORY_FIDELITYFX_FRAMEGEN=1 without VICTORY_FIDELITYFX_DIR: frame generation off"),
+            }
+        }
         victory_loader::load(&prepared, &images)?
     };
     // The program is mapped from the copy `load` wrote: the file's bytes
@@ -126,6 +151,15 @@ pub fn run(
     );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     victory_hle::modules::files::mount_at('G', title_dir);
+    // The stand-in pad's keys, read again within a second when the file changes.
+    victory_hle::modules::gameinput::binds::use_file(cfg.data_dir.join("keys.txt"));
+    // The Controls menu (F4) edits native-keys.txt (`VICTORY_NATIVE_KEYS`, else the data
+    // folder's) and the mouse's part of keys.txt.
+    #[cfg(windows)]
+    {
+        victory_hle::modules::gameinput::menu::use_native_file(cfg.data_dir.join("native-keys.txt"));
+        victory_hle::modules::gameinput::menu::start();
+    }
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
@@ -241,15 +275,25 @@ pub fn run(
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
     // overrides it; `off` leaves the title alone).
+    // `VICTORY_FPS` (our light frames, off without it): the simulation's
+    // shortest step follows the faster of its rate and the title's, so light
+    // frames shown faster keep game time to the wall clock.
+    #[cfg(windows)]
+    let light_fps = if execute { victory_hle::fpslimit::light_fps() } else { None };
+    #[cfg(windows)]
+    let mut title_fps = None;
     #[cfg(windows)]
     if execute && let Some(ms) = victory_loader::frame_rate::asked_interval_ms() {
         use victory_loader::frame_rate::{Patched, SITES, apply, title_interval_us, title_rate};
         let asked = std::env::var("VICTORY_TITLE_FPS").ok();
         match title_rate(ms, asked.as_deref()) {
             Some(rate) => {
+                title_fps = Some(rate);
                 let size = image.info().size_of_image as usize;
+                // With `VICTORY_FPS` the shortest step is patched below.
+                let sites = if light_fps.is_some() { &SITES[..2] } else { &SITES[..] };
                 // SAFETY: the image stays mapped and nothing of it has run yet.
-                let done = unsafe { apply(image.base(), size, rate, &SITES) };
+                let done = unsafe { apply(image.base(), size, rate, sites) };
                 let patched = done.iter().filter(|d| **d == Patched::Done).count();
                 println!(
                     "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
@@ -262,13 +306,33 @@ pub fn run(
             }
         }
     }
+    #[cfg(windows)]
+    if let Some(light) = light_fps {
+        use victory_loader::frame_rate::{Patched, SITES, apply, step_rate};
+        let step = step_rate(title_fps, light);
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        let done = unsafe { apply(image.base(), size, step, &SITES[2..]) };
+        let patched = done.iter().all(|d| *d == Patched::Done);
+        println!(
+            "frame rate: light frames at up to {light} a second (VICTORY_FPS); the simulation's shortest step 1/{step} s ({})",
+            if patched { "patched" } else { "NOT patched: see the log" }
+        );
+        // The title's own frame limiter, let through in light frames.
+        // SAFETY: as above.
+        unsafe { victory_hle::fpslimit::install(image.base()) };
+    }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).
     #[cfg(windows)]
     if execute && fsr.is_none() {
         let size = image.info().size_of_image as usize;
+        // Any output size (VICTORY_NATIVE_1440P, VICTORY_OUTPUT_SIZE,
+        // VICTORY_ASPECT, VICTORY_HUD_LINES; Series X; off without them).
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        let native = unsafe { crate::native_size::apply_asked(image.base(), size, matches!(console, Console::SeriesX)) };
+        // SAFETY: as above.
+        unsafe { victory_loader::resolution::apply_asked(image.base(), size, native) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
@@ -293,6 +357,21 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // The host GPU is made now, before any title code runs
+    // (`VICTORY_HOST_EARLY=1`, off by default), not at the title's first command
+    // list: the time the driver takes is then not spent inside the title's
+    // start, which the title's own watchdog ends after about 30 s without
+    // progress. The driver alone took that long in some runs (AMD's reads its
+    // whole pipeline cache in `D3D12CreateDevice`). Not on a thread of its own
+    // earlier: the loading above patches the process's TLS and maps DLLs while
+    // the driver would be loading its own.
+    if let Some((made, took)) = victory_hle::modules::d3d12x::make_host_gpu_early() {
+        println!(
+            "host gpu       {} before the title starts, in {} ms",
+            if made { "made" } else { "not made" },
+            took.as_millis()
+        );
+    }
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main

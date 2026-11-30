@@ -310,6 +310,47 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
         .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
 }
 
+/// Whether a compute container is one of the title's `bvh_skinning`
+/// programs: they pose every animated mesh (and its motion) once more, only
+/// for the ray-tracing structures. With every ray a miss
+/// (`VICTORY_RT_MISS=1`) and the structure builder off, nothing reads what
+/// they write, and they were the largest share of the card's time in a
+/// cutscene (~6 ms a dispatch, hundreds a frame).
+///
+/// The container holds its entry point's name, not the effect's: all 30
+/// entry points named `CSComputeSkinning*` in the title's shader file are
+/// `bvh_skinning`'s; the picture's own skinning is `CS_PedStandardSkinning*`,
+/// `CS_PosOnlyLodSkinning*` and the cloth's `computeclothSkinning`.
+#[cfg(windows)]
+fn skins_for_rays(bytes: &[u8]) -> bool {
+    const NAME: &[u8] = b"CSComputeSkinning";
+    bytes.windows(NAME.len()).any(|w| w == NAME)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn ray_skinning_programs_are_known_by_name() {
+    assert!(skins_for_rays(b"..\0CSComputeSkinningRigidVelocity_1c34db0a_Wrapped\0.."));
+    assert!(!skins_for_rays(b"..\0CS_PedStandardSkinning_3_00aa11bb_Wrapped\0.."));
+    assert!(!skins_for_rays(b"computeclothSkinning"));
+}
+
+/// Whether a dispatch of `this` is left out because it only feeds the
+/// ray-tracing structures, which nothing walks: every ray is a miss
+/// (`VICTORY_RT_MISS=1`) and the builder is off. `VICTORY_RT_SKIN=1` runs
+/// them anyway.
+#[cfg(windows)]
+pub(crate) fn skips_rt_skin(this: This) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !this.is_null()
+        && pipeline(this).rt_skin
+        && *ON.get_or_init(|| {
+            victory_shader::emit::rt_miss()
+                && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
+                && std::env::var_os("VICTORY_RT_SKIN").is_none_or(|v| v != "1")
+        })
+}
+
 /// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
 /// stays in the host's copies and is not copied back into title memory. A
 /// check for a first run of the whole builder: a stage that stores where
@@ -448,8 +489,22 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    #[cfg(windows)]
+    native: Option<Box<NativeGraphics>>,
+    /// One of the title's skinning passes for the ray-tracing structures
+    /// ([`skins_for_rays`]).
+    #[cfg(windows)]
+    rt_skin: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
+
+#[cfg(windows)]
+struct NativeGraphics {
+    key: u64,
+    state: victory_shader::native::RenderState,
+    made: OnceLock<(host::Bound, Result<Arc<make::Pending>, &'static str>)>,
+    other: std::sync::atomic::AtomicBool,
+}
 
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
@@ -483,7 +538,11 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    let p = pipeline(this);
+    if let Some(n) = &p.native {
+        return make::ready(n.made.get()?.1.as_ref().ok()?);
+    }
+    make::ready(&p.host)
 }
 
 #[cfg(windows)]
@@ -492,6 +551,104 @@ pub(crate) fn host_pipeline_for_dispatch<'a>(this: This) -> Option<&'a host::Hos
         return None;
     }
     make::ready_for_dispatch(&pipeline(this).host)
+}
+
+#[cfg(windows)]
+pub(crate) fn create_native_graphics(
+    key: u64,
+    vertex: &[u8],
+    pixel: Option<&[u8]>,
+    state: victory_shader::native::RenderState,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    let mut shaders = vec![shader("vertex", vertex)];
+    shaders.extend(pixel.map(|ps| shader("pixel", ps)));
+    let translates = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        shaders.iter().all(|s| s.translated().is_some())
+    }));
+    if !matches!(translates, Ok(true)) {
+        return crate::object::E_NOTIMPL;
+    }
+    let pipeline = Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS),
+        packet: [0; 8],
+        host: Arc::new(make::Pending::without_host()),
+        builder: false,
+        native: Some(Box::new(NativeGraphics {
+            key,
+            state,
+            made: OnceLock::new(),
+            other: std::sync::atomic::AtomicBool::new(false),
+        })),
+        rt_skin: false,
+        shaders,
+        bound: std::sync::atomic::AtomicBool::new(false),
+    });
+    object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
+}
+
+#[cfg(windows)]
+pub(crate) fn is_native_graphics(this: This) -> bool {
+    !this.is_null() && pipeline(this).native.is_some()
+}
+
+#[cfg(windows)]
+pub(crate) fn native_bind(this: This, bound: impl Fn() -> host::Bound) -> bool {
+    let p = pipeline(this);
+    let Some(n) = &p.native else { return true };
+    let mut now = None;
+    let (first, made) = n.made.get_or_init(|| {
+        let b = bound();
+        now = Some(b.clone());
+        let made = host::GraphicsState::from_render_state(&n.state, &b).map(|g| {
+            let pending = Arc::new(make::Pending::new(p.shaders.clone(), Some(Box::new(g))));
+            make::early(&pending, false);
+            pending
+        });
+        match &made {
+            Ok(_) => {
+                crate::device::NATIVE_GRAPHICS[0]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::info!(
+                    targets = ?b.targets.iter().map(|f| f.0).collect::<Vec<_>>(),
+                    depth = b.depth.0,
+                    samples = b.samples,
+                    topology = b.topology,
+                    "P.4: 0x1c8 pipeline 1c8_{:016x} started at its first draw",
+                    n.key
+                );
+            }
+            Err(why) => {
+                crate::device::NATIVE_GRAPHICS[1]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                if !seen.contains(why) {
+                    seen.push(why);
+                    tracing::warn!(
+                        key = format_args!("{:016x}", n.key),
+                        "P.4: a 0x1c8 pipeline's state refused: {why} (logged once a reason)"
+                    );
+                }
+            }
+        }
+        (b, made)
+    });
+    if made.is_err() {
+        return false;
+    }
+    let same = match now {
+        Some(_) => true,
+        None => *first == bound(),
+    };
+    if !same && !n.other.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            key = format_args!("{:016x}", n.key),
+            "P.4: a 0x1c8 pipeline drawn into other targets than at its first draw: those draws dropped"
+        );
+    }
+    same
 }
 
 /// Host pipelines queued and not made yet.
@@ -640,6 +797,9 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        native: None,
+        rt_skin: shaders.iter().any(|s| s.stage == "compute" && skins_for_rays(&s.container)),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -686,6 +846,72 @@ pub(crate) extern "system" fn create_compute(
         iid,
         out,
     )
+}
+
+pub(crate) fn create_compute_from(container: &[u8], iid: *const Iid, out: *mut This) -> HRESULT {
+    hand_out(
+        vec![shader("compute", container)],
+        #[cfg(windows)]
+        None,
+        iid,
+        out,
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn create_probe(key: u64, iid: *const Iid, out: *mut This) -> HRESULT {
+    let pipeline = Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS),
+        packet: [0; 8],
+        host: Arc::new(make::Pending::without_host()),
+        builder: false,
+        native: None,
+        rt_skin: false,
+        shaders: Vec::new(),
+        bound: std::sync::atomic::AtomicBool::new(false),
+    });
+    let hr = object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out);
+    if hr >= 0 && !out.is_null() {
+        let made = unsafe { *out } as usize;
+        PROBES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(made, (key, Vec::new()));
+        ANY_PROBE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    hr
+}
+
+#[cfg(windows)]
+static PROBES: std::sync::Mutex<std::collections::BTreeMap<usize, (u64, Vec<String>)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+#[cfg(windows)]
+static ANY_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(crate) fn is_probe(this: This) -> bool {
+    ANY_PROBE.load(std::sync::atomic::Ordering::Relaxed)
+        && PROBES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(this as usize))
+}
+
+#[cfg(windows)]
+pub(crate) fn probe_note(this: This, state: impl FnOnce() -> String) {
+    let mut probes = PROBES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((key, seen)) = probes.get_mut(&(this as usize)) else {
+        return;
+    };
+    if seen.len() >= 4 {
+        return;
+    }
+    let state = state();
+    if seen.contains(&state) {
+        return;
+    }
+    tracing::info!("P.4 probe 1c8_{key:016x}: {state}");
+    seen.push(state);
 }
 
 /// Device method 0x1f0: the plain compute description plus console
@@ -896,7 +1122,15 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(PIPELINE, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Pipeline>(this)
+    let left = object::release_boxed::<Pipeline>(this);
+    #[cfg(windows)]
+    if left == 0 && ANY_PROBE.load(std::sync::atomic::Ordering::Relaxed) {
+        PROBES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(this as usize));
+    }
+    left
 }
 
 /// IUnknown 3, object 4, device child 1, pipeline 3.

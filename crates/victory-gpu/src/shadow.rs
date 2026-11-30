@@ -89,6 +89,8 @@ struct Card {
     dirty: Mutex<Vec<(usize, usize)>>,
     /// Whether something was put into `dirty` since it was last taken.
     touched: std::sync::atomic::AtomicBool,
+    /// The copy itself, for [`TOUCHED`]: set when it is listed in [`CARDED`].
+    me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes.
     size: u64,
     /// Whether the side shaders see is in the card's own memory (else in
@@ -101,6 +103,12 @@ struct Card {
 /// traced through).
 static CARD_SIDE_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Bytes of two-sided copies whose side shaders see is in the card's own
+/// memory, held against [`two_sided`]'s limit. Given back when the copy goes:
+/// counted only up, every new arena went to the PC's memory once 4 GiB had
+/// been made over a session (AnyXboxX #549).
+static TWO_SIDED_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+
 /// Local-VRAM buffer breakdown for the HUD: `[card_buffers, bvh_arenas]`.
 pub(crate) fn vram_breakdown() -> [u64; 2] {
     [0, 1].map(|i| CARD_SIDE_BYTES[i].load(Ordering::Relaxed))
@@ -108,6 +116,29 @@ pub(crate) fn vram_breakdown() -> [u64; 2] {
 
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// The copies in the card's memory whose `touched` went from false to true
+/// since [`card_dirty`] last took them: it looks at these only. Walking all
+/// of [`CARDED`] (~4,000) at each of ~29 submissions a frame, an upgrade and
+/// an atomic swap each, was 10% of the submitting thread (run 104's profile).
+static TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// `VICTORY_CARD_DIRTY_SCAN=1`: [`card_dirty`] walks every copy, as before.
+fn card_dirty_scan() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_DIRTY_SCAN").is_some_and(|v| v == "1"))
+}
+
+/// Lists a new copy in the card's memory ([`CARDED`]), and once in
+/// [`TOUCHED`] so that a change made before it knew itself is not missed.
+fn list_carded(shadow: &Arc<Shadow>) {
+    let weak = Arc::downgrade(shadow);
+    if let Some(card) = &shadow.card {
+        let _ = card.me.set(weak.clone());
+    }
+    TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(weak.clone());
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(weak);
+}
 
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were.
@@ -133,6 +164,22 @@ pub(crate) fn card_stats() -> [u64; 4] {
 /// side (`Host::card_before`).
 pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
+    if !card_dirty_scan() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        if CALLS.fetch_add(1, Ordering::Relaxed) % 256 == 255 {
+            CARDED.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| w.strong_count() > 0);
+        }
+        let touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
+        for weak in touched {
+            let Some(shadow) = weak.upgrade() else {
+                continue;
+            };
+            if let Some(ranges) = take_card_dirty(&shadow) {
+                out.push((shadow, ranges));
+            }
+        }
+        return out;
+    }
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     carded.retain(|weak| {
         let Some(shadow) = weak.upgrade() else {
@@ -153,6 +200,18 @@ pub(crate) fn card_dirty() -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
         true
     });
     out
+}
+
+/// [`card_dirty`] of one copy: its changed ranges if it was touched (and
+/// some were left).
+fn take_card_dirty(shadow: &Shadow) -> Option<Vec<(usize, usize)>> {
+    let c = shadow.card.as_ref()?;
+    if !c.touched.swap(false, Ordering::AcqRel) {
+        return None;
+    }
+    let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+    let ranges = joined(std::mem::take(&mut *dirty));
+    (!ranges.is_empty()).then_some(ranges)
 }
 
 /// Copies of memory (from, to, bytes: apart), on several threads if they are
@@ -235,11 +294,13 @@ struct Workers {
     more: std::sync::Condvar,
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`]: a quarter of the processor's, 2 to 6
+/// (`VICTORY_WIDE_WORKERS=<n>`: n, 1 to 16).
 fn wide_threads() -> usize {
-    std::thread::available_parallelism()
-        .map_or(4, |n| n.get() / 4)
-        .clamp(2, 6)
+    if let Some(n) = std::env::var("VICTORY_WIDE_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        return n.clamp(1, 16);
+    }
+    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
 }
 
 fn workers() -> &'static Workers {
@@ -286,6 +347,10 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
+    // With `VICTORY_WAKE_ONE`: helpers woken, one for each job beyond the
+    // one this thread takes first, at most all of them (all were woken for
+    // every call, 4 for 2 jobs, and those that found nothing slept again).
+    let wake = if wake_one() { (jobs.len() - 1).min(wide_threads()) } else { usize::MAX };
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -301,7 +366,13 @@ fn wide(jobs: Vec<Job>) {
             }));
         }
     }
-    workers.more.notify_all();
+    if wake >= wide_threads() {
+        workers.more.notify_all();
+    } else {
+        // A helper busy meanwhile looks at the queue before it sleeps, and
+        // this thread takes what nobody took: no job waits for a thread.
+        (0..wake).for_each(|_| workers.more.notify_one());
+    }
     loop {
         let job = workers
             .jobs
@@ -317,6 +388,11 @@ fn wide(jobs: Vec<Job>) {
     while *n > 0 {
         n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
     }
+}
+
+/// Runs `jobs` on the kept threads and on this one ([`wide`]).
+pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
+    wide(jobs);
 }
 
 /// Calls `work` with every number under `n`, on the kept threads and on
@@ -341,6 +417,88 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
         })
         .collect();
     wide(jobs);
+}
+
+/// `VICTORY_WIDE_CHUNK=<n>` (1, the default: as before): a submission's
+/// refreshes of copies go to the kept threads `n` at a time, and a thread is
+/// woken for every `n` of them ([`wide_each_from`]).
+///
+/// Why: 9,584 refreshes a frame in 38 flushes, 8,438 of them known to copy
+/// nothing and 9,086 of them told so on the threads (session 2026-11-28
+/// 00:45): each took its number from one counter all the threads share, and
+/// a flush of a few small ones woke as many threads as it had pieces.
+pub(crate) fn wide_chunk() -> usize {
+    static CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        let chunk =
+            std::env::var("VICTORY_WIDE_CHUNK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1usize).clamp(1, 256);
+        if chunk > 1 {
+            tracing::info!(chunk, "refreshes of copies go to the kept threads several at a time (VICTORY_WIDE_CHUNK)");
+        }
+        chunk
+    })
+}
+
+/// [`wide_each`] for many small pieces behind a few long ones: the numbers
+/// under `single` go one at a time (the long pieces: each may be a thread's
+/// whole share), the others `chunk` at a time, and no more threads take part
+/// than there are such shares. With `chunk` 1 it is [`wide_each`].
+pub(crate) fn wide_each_from(n: usize, single: usize, chunk: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    let (single, chunk) = (single.min(n), chunk.max(1));
+    if chunk == 1 {
+        return wide_each(n, work);
+    }
+    let threads = (wide_threads() + 1).min(shares(n, single, chunk));
+    if threads < 2 {
+        (0..n).for_each(work);
+        return;
+    }
+    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let work = Arc::new(work);
+    let jobs = (0..threads)
+        .map(|_| {
+            let (next, work) = (next.clone(), work.clone());
+            Box::new(move || {
+                while let Some((from, to)) = claim(&next, n, single, chunk) {
+                    (from..to).for_each(|i| work(i));
+                }
+            }) as Job
+        })
+        .collect();
+    wide(jobs);
+}
+
+/// How many shares [`claim`] cuts `n` numbers into.
+fn shares(n: usize, single: usize, chunk: usize) -> usize {
+    let single = single.min(n);
+    single + (n - single).div_ceil(chunk.max(1))
+}
+
+/// Whether [`wide`] wakes only as many helpers as it has jobs for them
+/// (foxhound 8c1fa5d). Off unless `VICTORY_WAKE_ONE=1`.
+fn wake_one() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAKE_ONE").is_some_and(|v| v == "1"))
+}
+
+/// With [`wide_back`]: the snapshots noted while a submission is prepared
+/// (from, to, bytes), taken by [`take_snapshots`].
+static SNAPS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
+
+/// The next numbers under `n` for one thread, counted on in `next`: one while
+/// they are under `single`, then up to `chunk`. `None`: all are taken.
+fn claim(next: &std::sync::atomic::AtomicUsize, n: usize, single: usize, chunk: usize) -> Option<(usize, usize)> {
+    let mut from = next.load(Ordering::Relaxed);
+    loop {
+        if from >= n {
+            return None;
+        }
+        let to = if from < single { from + 1 } else { (from + chunk).min(n) };
+        match next.compare_exchange_weak(from, to, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some((from, to)),
+            Err(now) => from = now,
+        }
+    }
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -530,6 +688,63 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
     runs
 }
 
+/// [`dword_runs`] with no gap, the fast way where it can be: a frame compares
+/// 12 MB this way and finds 80,000 runs.
+fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2, and the lengths are the same.
+        return unsafe { word_runs_avx2(title, held) };
+    }
+    dword_runs(at, title, held, 0)
+}
+
+/// # Safety
+/// AVX2, and two slices of one length, whole words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((a, n)) if *a + *n == from => *n += len,
+        _ => runs.push((from, len)),
+    };
+    let n = title.len();
+    let mut i = 0;
+    while i + 256 <= n {
+        let mut differ = 0u64;
+        for k in 0..8 {
+            // SAFETY: inside both slices (`i + 256 <= n`).
+            let same = unsafe {
+                _mm256_cmpeq_epi32(
+                    _mm256_loadu_si256(title.as_ptr().add(i + 32 * k).cast()),
+                    _mm256_loadu_si256(held.as_ptr().add(i + 32 * k).cast()),
+                )
+            };
+            differ |= u64::from(!_mm256_movemask_ps(_mm256_castsi256_ps(same)) as u8) << (8 * k);
+        }
+        while differ != 0 {
+            let first = differ.trailing_zeros();
+            let count = (differ >> first).trailing_ones();
+            push(i + 4 * first as usize, 4 * count as usize);
+            if first + count >= 64 {
+                break;
+            }
+            differ &= u64::MAX << (first + count);
+        }
+        i += 256;
+    }
+    while i + 4 <= n {
+        if title[i..i + 4] != held[i..i + 4] {
+            push(i, 4);
+        }
+        i += 4;
+    }
+    runs
+}
+
+
 #[cfg(test)]
 mod merge_tests {
     use super::{changed_runs, dword_runs};
@@ -655,6 +870,7 @@ impl Drop for Shadow {
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         if let Some(card) = self.card.as_ref().filter(|card| card.on_card) {
             CARD_SIDE_BYTES[usize::from(self.window)].fetch_sub(card.size, Ordering::Relaxed);
+            TWO_SIDED_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
         }
     }
 }
@@ -1344,7 +1560,7 @@ impl Shadow {
                 let runs = if whole {
                     vec![(0, n)]
                 } else {
-                    dword_runs(at, held, title, 0)
+                    word_runs(at, held, title)
                 };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
@@ -1414,7 +1630,11 @@ impl Shadow {
             }
         }
         // (Under the lock: what takes the list sees it or finds it set.)
-        card.touched.store(true, Ordering::Release);
+        if !card.touched.swap(true, Ordering::AcqRel)
+            && let Some(me) = card.me.get()
+        {
+            TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        }
     }
 
     /// `bytes` were put into title memory at `address`, and the submission
@@ -1762,21 +1982,20 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
     let host = host()?;
     // At most so much on the card's own memory, and while it has room; past
     // that the side shaders see is in the PC's memory.
-    static USED: AtomicU64 = AtomicU64::new(0);
     let most = 4294967296;
     let size = len.next_multiple_of(1 << 16);
     let room = host
         .video_memory()
         .is_none_or(|[budget, used, ..]| used + size < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(size)?;
-    let on_card = if room && USED.fetch_add(size, Ordering::Relaxed) + size <= most {
+    let on_card = if room && TWO_SIDED_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size <= most {
         host.uav_buffer(size).or_else(|| {
-            USED.fetch_sub(size, Ordering::Relaxed);
+            TWO_SIDED_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
             None
         })
     } else {
         if room {
-            USED.fetch_sub(size, Ordering::Relaxed);
+            TWO_SIDED_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
         }
         None
     };
@@ -1803,14 +2022,12 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
         staging,
         dirty: Mutex::default(),
         touched: Default::default(),
+        me: Default::default(),
         size,
         on_card,
     });
     let shadow = Arc::new(shadow);
-    CARDED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(Arc::downgrade(&shadow));
+    list_carded(&shadow);
     Some(shadow)
 }
 
@@ -1918,6 +2135,7 @@ impl Shadow {
             staging: none(),
             dirty: Mutex::default(),
             touched: Default::default(),
+            me: Default::default(),
             size: len,
             on_card: false,
         });
@@ -2022,4 +2240,43 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod wide_chunk_tests {
+    use super::{claim, shares, wide_each_from};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    /// The long pieces go one at a time, the others by the chunk, each
+    /// number once.
+    #[test]
+    fn numbers_are_claimed_once_each_the_single_ones_first() {
+        let next = AtomicUsize::new(0);
+        let mut got = Vec::new();
+        while let Some(range) = claim(&next, 23, 3, 8) {
+            got.push(range);
+        }
+        assert_eq!(got, [(0, 1), (1, 2), (2, 3), (3, 11), (11, 19), (19, 23)]);
+        assert_eq!(shares(23, 3, 8), 6);
+        // More single ones named than there are numbers.
+        assert_eq!(shares(2, 5, 8), 2);
+        assert_eq!(shares(0, 0, 8), 0);
+        assert_eq!(shares(7, 0, 8), 1);
+        assert!(claim(&AtomicUsize::new(0), 0, 0, 8).is_none());
+        assert_eq!(claim(&AtomicUsize::new(0), 2, 5, 8), Some((0, 1)));
+    }
+
+    /// Every number is worked once, whatever the chunk and however few.
+    #[test]
+    fn every_number_is_worked_once_whatever_the_chunk() {
+        for (n, single, chunk) in [(0, 0, 8), (1, 0, 8), (7, 0, 8), (100, 0, 8), (1000, 3, 16), (300, 300, 4), (257, 1, 1), (9, 2, 256)] {
+            let worked: Arc<Vec<AtomicU32>> = Arc::new((0..n).map(|_| AtomicU32::new(0)).collect());
+            let counted = worked.clone();
+            wide_each_from(n, single, chunk, move |i| {
+                counted[i].fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(worked.iter().all(|w| w.load(Ordering::Relaxed) == 1), "n {n}, single {single}, chunk {chunk}");
+        }
+    }
 }

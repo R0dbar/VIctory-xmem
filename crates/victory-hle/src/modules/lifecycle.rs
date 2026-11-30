@@ -21,6 +21,28 @@ use windows_sys::core::{PCSTR, PCWSTR, w};
 
 use crate::{HleModule, hle_export};
 
+/// `VICTORY_DPI_AWARE=1` (off by default; Vertex b1952f92 has it on): the
+/// process is made per-monitor DPI aware (v2) before any window is
+/// created, so display scaling (125 %, 150 %) does not stretch the game's
+/// window or oversize its menus.
+pub fn pixels_one_for_one() {
+    if std::env::var_os("VICTORY_DPI_AWARE").is_none_or(|v| v != "1") {
+        return;
+    }
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, PROCESS_PER_MONITOR_DPI_AWARE, SetProcessDpiAwareness,
+        SetProcessDpiAwarenessContext,
+    };
+    // SAFETY: a process-wide opt-in before any window is made.
+    if unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } != 0 {
+        tracing::info!("process DPI awareness: per-monitor v2 (VICTORY_DPI_AWARE)");
+    } else {
+        // SAFETY: as above, the older call.
+        let _ = unsafe { SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE) };
+        tracing::info!("process DPI awareness: per-monitor (VICTORY_DPI_AWARE)");
+    }
+}
+
 /// A suspend routine (`quiesced`) or a constrained-change routine
 /// (`constrained`): both take a flag and the title's context.
 type Routine = extern "system" fn(flag: u8, context: *mut c_void);
@@ -287,8 +309,64 @@ fn hook(hwnd: HWND) {
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
         let black = gdi::GetStockObject(gdi::BLACK_BRUSH);
         wm::SetClassLongPtrW(hwnd, wm::GCLP_HBRBACKGROUND, black as isize);
+        if wm::GetParent(hwnd).is_null() {
+            fullscreen(hwnd);
+        }
     }
-    super::gameinput::mouse::install(hwnd);
+    if super::gameinput::coasting() {
+        super::gameinput_coasting::mouse::install(hwnd);
+    }
+}
+
+/// A window the title made.
+pub(crate) fn is_title_window(hwnd: HWND) -> bool {
+    // SAFETY: a plain query; a null window has no properties.
+    !hwnd.is_null() && unsafe { !wm::GetPropW(hwnd, TITLE_PROC).is_null() }
+}
+
+/// `VICTORY_FULLSCREEN=1` makes the title's window borderless and the size
+/// of the primary screen (`VICTORY_FULLSCREEN_RES=WIDTHxHEIGHT` for another
+/// size); what it shows is scaled to it. Wine hands a borderless window that
+/// covers the screen to the window manager as full screen.
+fn fullscreen(hwnd: HWND) {
+    if std::env::var_os("VICTORY_FULLSCREEN").is_none_or(|v| v != "1") {
+        return;
+    }
+    // SAFETY: a top-level window this thread just created.
+    unsafe {
+        let (width, height) = std::env::var("VICTORY_FULLSCREEN_RES")
+            .ok()
+            .as_deref()
+            .and_then(parse_window_limit)
+            .unwrap_or_else(|| {
+                (
+                    wm::GetSystemMetrics(wm::SM_CXSCREEN),
+                    wm::GetSystemMetrics(wm::SM_CYSCREEN),
+                )
+            });
+        let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+        let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
+        let frame = wm::WS_EX_CLIENTEDGE
+            | wm::WS_EX_WINDOWEDGE
+            | wm::WS_EX_DLGMODALFRAME
+            | wm::WS_EX_STATICEDGE;
+        wm::SetWindowLongW(
+            hwnd,
+            wm::GWL_STYLE,
+            ((style & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP) as i32,
+        );
+        wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, (ex & !frame) as i32);
+        wm::SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            width,
+            height,
+            wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
+        );
+        tracing::info!(width, height, "title window made borderless full screen");
+    }
 }
 
 extern "system" fn window_proc(
@@ -297,7 +375,9 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if let Some(result) = super::gameinput::mouse::window_message(hwnd, message, wparam, lparam) {
+    if super::gameinput::coasting()
+        && let Some(result) = super::gameinput_coasting::mouse::window_message(hwnd, message, wparam, lparam)
+    {
         return result;
     }
     if message == wm::WM_ERASEBKGND {
@@ -328,8 +408,9 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETCURSOR
         && (lparam as u32 & 0xFFFF) == wm::HTCLIENT
-        && super::gameinput::cursor_locked()
+        && (super::gameinput::mouse::taken() || super::gameinput::coasting() && super::gameinput_coasting::cursor_locked())
     {
+        // While the mouse turns the view there is no cursor over the picture.
         // SAFETY: hides the cursor only inside our client area on the UI thread.
         unsafe { wm::SetCursor(std::ptr::null_mut()) };
         return 1;

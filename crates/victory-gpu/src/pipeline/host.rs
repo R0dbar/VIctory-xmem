@@ -91,6 +91,150 @@ impl Default for GraphicsState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Bound {
+    pub(crate) targets: Vec<DXGI_FORMAT>,
+    pub(crate) depth: DXGI_FORMAT,
+    pub(crate) samples: u32,
+    pub(crate) topology: u32,
+}
+
+impl GraphicsState {
+    pub(crate) fn from_render_state(r: &victory_shader::native::RenderState, bound: &Bound) -> Result<GraphicsState, &'static str> {
+        let mut g = GraphicsState::default();
+        let factor = |f: u32| -> Result<D3D12_BLEND, &'static str> {
+            Ok(match f {
+                0 => D3D12_BLEND_ZERO,
+                1 => D3D12_BLEND_ONE,
+                2 => D3D12_BLEND_SRC_COLOR,
+                3 => D3D12_BLEND_INV_SRC_COLOR,
+                4 => D3D12_BLEND_SRC_ALPHA,
+                5 => D3D12_BLEND_INV_SRC_ALPHA,
+                6 => D3D12_BLEND_DEST_ALPHA,
+                7 => D3D12_BLEND_INV_DEST_ALPHA,
+                8 => D3D12_BLEND_DEST_COLOR,
+                9 => D3D12_BLEND_INV_DEST_COLOR,
+                10 => D3D12_BLEND_SRC_ALPHA_SAT,
+                13 => D3D12_BLEND_BLEND_FACTOR,
+                14 => D3D12_BLEND_INV_BLEND_FACTOR,
+                15 => D3D12_BLEND_SRC1_COLOR,
+                16 => D3D12_BLEND_INV_SRC1_COLOR,
+                17 => D3D12_BLEND_SRC1_ALPHA,
+                18 => D3D12_BLEND_INV_SRC1_ALPHA,
+                19 => D3D12_BLEND_ALPHA_FACTOR,
+                20 => D3D12_BLEND_INV_ALPHA_FACTOR,
+                _ => return Err("a blend factor with no D3D12 counterpart"),
+            })
+        };
+        let op = |c: u32| -> Result<D3D12_BLEND_OP, &'static str> {
+            Ok(match c {
+                0 => D3D12_BLEND_OP_ADD,
+                1 => D3D12_BLEND_OP_SUBTRACT,
+                2 => D3D12_BLEND_OP_MIN,
+                3 => D3D12_BLEND_OP_MAX,
+                4 => D3D12_BLEND_OP_REV_SUBTRACT,
+                _ => return Err("a blend function with no D3D12 counterpart"),
+            })
+        };
+        if r.color_control >> 4 & 7 != 1 || r.color_control >> 16 & 0xff != 0xcc {
+            return Err("CB_COLOR_CONTROL other than normal with ROP3 copy");
+        }
+        g.blend.IndependentBlendEnable = true.into();
+        for (t, &b) in r.blend.iter().enumerate() {
+            let rt = &mut g.blend.RenderTarget[t];
+            rt.RenderTargetWriteMask = (r.target_mask >> (4 * t) & 0xf) as u8;
+            if b >> 30 & 1 == 0 {
+                continue;
+            }
+            let (sc, comb, dc) = (b & 31, b >> 5 & 7, b >> 8 & 31);
+            let (sa, ca, da) = if b >> 29 & 1 == 1 { (b >> 16 & 31, b >> 21 & 7, b >> 24 & 31) } else { (sc, comb, dc) };
+            rt.BlendEnable = true.into();
+            rt.SrcBlend = factor(sc)?;
+            rt.DestBlend = factor(dc)?;
+            rt.BlendOp = op(comb)?;
+            rt.SrcBlendAlpha = factor(sa)?;
+            rt.DestBlendAlpha = factor(da)?;
+            rt.BlendOpAlpha = op(ca)?;
+        }
+        let mode = r.mode_cntl;
+        g.rasterizer.CullMode = match mode & 3 {
+            0 => D3D12_CULL_MODE_NONE,
+            1 => D3D12_CULL_MODE_FRONT,
+            2 => D3D12_CULL_MODE_BACK,
+            _ => return Err("both faces culled"),
+        };
+        g.rasterizer.FrontCounterClockwise = (mode >> 2 & 1 == 0).into();
+        if mode >> 3 & 3 != 0 {
+            return Err("a polygon mode other than solid");
+        }
+        if r.poly_offset != [0; 3] {
+            return Err("a polygon offset (its units not located)");
+        }
+        if r.clip_cntl >> 26 & 1 != r.clip_cntl >> 27 & 1 {
+            return Err("near and far depth clipping set apart");
+        }
+        g.rasterizer.DepthClipEnable = (r.clip_cntl >> 26 & 1 == 0).into();
+        g.rasterizer.MultisampleEnable = (bound.samples > 1).into();
+        let dc = r.depth_control;
+        if dc >> 3 & 1 == 1 {
+            return Err("a depth bounds test");
+        }
+        let func = |f: u32| D3D12_COMPARISON_FUNC(f as i32 + 1);
+        g.depth.DepthEnable = (dc >> 1 & 1 == 1).into();
+        g.depth.DepthWriteMask = if dc >> 2 & 1 == 1 { D3D12_DEPTH_WRITE_MASK_ALL } else { D3D12_DEPTH_WRITE_MASK_ZERO };
+        g.depth.DepthFunc = func(dc >> 4 & 7);
+        g.depth.StencilEnable = (dc & 1 == 1).into();
+        let stencil_op = |o: u32| -> Result<D3D12_STENCIL_OP, &'static str> {
+            Ok(match o {
+                0 => D3D12_STENCIL_OP_KEEP,
+                1 => D3D12_STENCIL_OP_ZERO,
+                3 => D3D12_STENCIL_OP_REPLACE,
+                5 => D3D12_STENCIL_OP_INCR_SAT,
+                6 => D3D12_STENCIL_OP_DECR_SAT,
+                7 => D3D12_STENCIL_OP_INVERT,
+                8 => D3D12_STENCIL_OP_INCR,
+                9 => D3D12_STENCIL_OP_DECR,
+                _ => return Err("a stencil operation with no D3D12 counterpart"),
+            })
+        };
+        let sc = r.stencil_control;
+        let face = |at: u32, f: u32| -> Result<D3D12_DEPTH_STENCILOP_DESC, &'static str> {
+            Ok(D3D12_DEPTH_STENCILOP_DESC {
+                StencilFailOp: stencil_op(sc >> at & 0xf)?,
+                StencilPassOp: stencil_op(sc >> (at + 4) & 0xf)?,
+                StencilDepthFailOp: stencil_op(sc >> (at + 8) & 0xf)?,
+                StencilFunc: func(f),
+            })
+        };
+        g.depth.FrontFace = face(0, dc >> 8 & 7)?;
+        g.depth.BackFace = if dc >> 7 & 1 == 1 { face(12, dc >> 20 & 7)? } else { g.depth.FrontFace };
+        if r.stencil_ref_mask & !0xff != r.stencil_ref_mask_bf & !0xff {
+            return Err("stencil masks that differ by face");
+        }
+        if g.depth.StencilEnable.as_bool() && r.stencil_ref_mask >> 24 != 1 {
+            return Err("a stencil increment other than 1");
+        }
+        g.depth.StencilReadMask = (r.stencil_ref_mask >> 8) as u8;
+        g.depth.StencilWriteMask = (r.stencil_ref_mask >> 16) as u8;
+        if bound.targets.len() > 8 {
+            return Err("more than eight render targets");
+        }
+        g.targets.NumRenderTargets = bound.targets.len() as u32;
+        for (t, &f) in bound.targets.iter().enumerate() {
+            g.targets.RTFormats[t] = f;
+        }
+        g.depth_format = bound.depth;
+        g.samples = DXGI_SAMPLE_DESC { Count: bound.samples.max(1), Quality: 0 };
+        g.topology = match bound.topology {
+            1 => D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
+            2 | 3 | 10 | 11 => D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE,
+            4 | 5 | 12 | 13 | 17 => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            _ => return Err("a topology of another type"),
+        };
+        Ok(g)
+    }
+}
+
 /// Integer render target formats: D3D12 cannot blend into them.
 fn integer_format(f: DXGI_FORMAT) -> bool {
     matches!(
@@ -128,23 +272,39 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// others keep theirs.
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
-    let per_target = blend.IndependentBlendEnable.as_bool();
-    let blends = |i: usize| {
-        blend.RenderTarget[if per_target { i } else { 0 }]
-            .BlendEnable
-            .as_bool()
-    };
-    if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
-        return *blend;
-    }
+    let integer = |i: usize| integer_format(targets.RTFormats[i]);
     let mut host = *blend;
-    if !per_target {
-        host.IndependentBlendEnable = true.into();
-        host.RenderTarget = [blend.RenderTarget[0]; 8];
-    }
-    for i in 0..count {
-        if integer_format(targets.RTFormats[i]) {
+    if (0..count).any(integer) {
+        if !blend.IndependentBlendEnable.as_bool() {
+            let first = blend.RenderTarget[0];
+            let active = first.BlendEnable.as_bool() || first.LogicOpEnable.as_bool();
+            if active && (0..count).any(|i| !integer(i)) {
+                // One description for every target: each its own copy of slot 0, so that
+                // only the integer ones change. Slots past the targets in use do not blend.
+                host.IndependentBlendEnable = true.into();
+                for (i, target) in host.RenderTarget.iter_mut().enumerate() {
+                    if i < count {
+                        *target = first;
+                    } else {
+                        target.BlendEnable = false.into();
+                    }
+                }
+            } else if active {
+                // Every target is an integer one: switch slot 0 off, stay on one description.
+                host.RenderTarget[0].BlendEnable = false.into();
+                host.RenderTarget[0].LogicOpEnable = false.into();
+            }
+        }
+        for i in (0..count).filter(|&i| integer(i)) {
             host.RenderTarget[i].BlendEnable = false.into();
+            host.RenderTarget[i].LogicOpEnable = false.into();
+        }
+    }
+    // D3D12 rejects a PSO that has IndependentBlendEnable and LogicOpEnable on any slot,
+    // even an unused one (E_INVALIDARG, and the draws are lost).
+    if host.IndependentBlendEnable.as_bool() {
+        for target in &mut host.RenderTarget {
+            target.LogicOpEnable = false.into();
         }
     }
     host
@@ -228,9 +388,17 @@ impl GraphicsState {
                 }
                 15 => {
                     self.targets = data.cast::<D3D12_RT_FORMAT_ARRAY>().read_unaligned();
-                    for f in &mut self.targets.RTFormats {
-                        f.0 = crate::resource::target_format(crate::resource::pc_format(f.0 as u32))
-                            as i32;
+                    // The console's stream struct is reused: formats past NumRenderTargets can
+                    // be stale, and D3D12 rejects any that is not UNKNOWN.
+                    self.targets.NumRenderTargets = self.targets.NumRenderTargets.min(8);
+                    let count = self.targets.NumRenderTargets as usize;
+                    for f in &mut self.targets.RTFormats[..count] {
+                        f.0 = crate::resource::target_format(crate::resource::pc_format(
+                            f.0 as u32,
+                        )) as i32;
+                    }
+                    for f in &mut self.targets.RTFormats[count..] {
+                        *f = DXGI_FORMAT_UNKNOWN;
                     }
                 }
                 16 => {
@@ -579,12 +747,15 @@ impl HostPipeline {
                 }
             }
             for (n, s) in t.static_samplers.iter().enumerate() {
+                let filter = s.filter_for_host(aniso_point_mip_supported);
+                // Reduction 1 (bits 7-8) is a comparison sampler.
+                let compares = (filter >> 7) & 3 == 1;
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
+                    Filter: D3D12_FILTER(filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
                     AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
                     AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
-                    MipLODBias: s.mip_lod_bias,
+                    MipLODBias: crate::sampler::with_extra(s.mip_lod_bias, compares, s.min_lod, s.max_lod),
                     MaxAnisotropy: s.max_anisotropy,
                     ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
                     BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
@@ -605,6 +776,9 @@ impl HostPipeline {
                     return None;
                 }
             };
+        // (`VICTORY_SAMPLERS_MADE`) Whether it has static samplers
+        // (`library::with_static_samplers`).
+        let _samplers = super::library::with_static_samplers(!samplers.is_empty());
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -645,6 +819,8 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            #[cfg(feature = "diagnostics")]
+            crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, true, &format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -706,6 +882,8 @@ impl HostPipeline {
             };
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            #[cfg(feature = "diagnostics")]
+            crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, false, &format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -823,6 +1001,8 @@ impl HostPipeline {
         };
         tracing::info!(?shaders, "host pipeline");
         crate::host::name(&pso, || format!("{shaders:?}"));
+        #[cfg(feature = "diagnostics")]
+        crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, false, &format!("{shaders:?}"));
         tracing::debug!(
             ?shaders,
             depth = ?g.depth,
@@ -1183,8 +1363,39 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        Ok((title_root(device, bytes)?, bytes.to_vec()))
     }
+}
+
+/// (`VICTORY_CP_SHARE_ROOTS=1`, off) Pipelines whose root signatures are
+/// byte for byte the same share one object, so the host list does not set
+/// the root signature again between them. The serialized blob covers the
+/// parameters, their flags, descriptor ranges and static samplers.
+fn title_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3D12RootSignature> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static SHARE: OnceLock<bool> = OnceLock::new();
+    let share = *SHARE.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_CP_SHARE_ROOTS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("root signatures: identical ones shared (VICTORY_CP_SHARE_ROOTS)");
+        }
+        on
+    });
+    // SAFETY: the root signature serializer produced these bytes.
+    let make = || unsafe { device.CreateRootSignature::<ID3D12RootSignature>(0, bytes) };
+    if !share {
+        return make();
+    }
+    static ROOTS: OnceLock<Mutex<HashMap<Vec<u8>, ID3D12RootSignature>>> = OnceLock::new();
+    let mut roots = ROOTS.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(root) = roots.get(bytes) {
+        return Ok(root.clone());
+    }
+    let root = make()?;
+    roots.insert(bytes.to_vec(), root.clone());
+    Ok(root)
 }
 
 #[cfg(test)]
@@ -1311,6 +1522,40 @@ mod tests {
             assert_eq!(host.RenderTarget[2].SrcBlend, D3D12_BLEND_SRC_ALPHA);
             assert_eq!(host.RenderTarget[0].DestBlend, D3D12_BLEND_INV_SRC_ALPHA);
         }
+    }
+
+    fn logic_op(independent: bool) -> D3D12_BLEND_DESC {
+        let mut b = GraphicsState::default().blend;
+        b.IndependentBlendEnable = independent.into();
+        b.RenderTarget[0].LogicOpEnable = true.into();
+        b.RenderTarget[0].LogicOp = D3D12_LOGIC_OP_COPY;
+        b
+    }
+
+    /// Slot 0 copied to every slot used to carry `LogicOpEnable` along with
+    /// `IndependentBlendEnable`, which D3D12 rejects (AnyXboxX #447/#457).
+    #[test]
+    fn logic_op_never_stays_on_with_independent_blend() {
+        let mixed = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UINT]);
+        let mut per_target = blending(true);
+        per_target.RenderTarget[1].LogicOpEnable = true.into();
+        per_target.RenderTarget[7].LogicOpEnable = true.into();
+        let mut both = blending(false);
+        both.RenderTarget[0].LogicOpEnable = true.into();
+        for (blend, t) in [
+            (logic_op(false), mixed),
+            (both, mixed),
+            (logic_op(true), targets(&[DXGI_FORMAT_R8G8B8A8_UNORM])),
+            (per_target, mixed),
+        ] {
+            let host = host_blend(&blend, &t);
+            assert!(host.IndependentBlendEnable.as_bool());
+            assert!(host.RenderTarget.iter().all(|r| !r.LogicOpEnable.as_bool()));
+        }
+        // One integer target alone stays on one description, switched off.
+        let host = host_blend(&logic_op(false), &targets(&[DXGI_FORMAT_R8_UINT]));
+        assert!(!host.IndependentBlendEnable.as_bool());
+        assert!(!host.RenderTarget[0].LogicOpEnable.as_bool());
     }
 
     #[test]

@@ -251,6 +251,9 @@ static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Whether the pipeline this thread makes has static samplers
+    /// ([`with_static_samplers`]).
+    static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Names the pipeline this thread makes next.
@@ -565,6 +568,37 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
     h.finalize().to_hex()[..32].to_owned()
 }
 
+/// (foxhound 7fa0e95 via OP-lite bc264a41) The pipelines this thread makes
+/// while the guard lives have static samplers (`samplers`). With
+/// `VICTORY_SAMPLERS_MADE=1` (default off) they are made every run, never
+/// loaded from or stored in the library.
+///
+/// Why (foxhound's measurement on a 4070 SUPER): the driver keeps static
+/// samplers in a table of its own and compiles their places in that table
+/// into the pipeline. A pipeline loaded from the library in another process
+/// keeps the places of the process that stored it; where that process made
+/// static samplers in another order, they are other samplers. Their case:
+/// PS_CompositeNMB loaded so read its colour-grading tables unfiltered,
+/// posterized light (bands); made in the run, smooth.
+pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
+    StaticSamplers(STATIC_SAMPLERS.replace(samplers))
+}
+
+/// See [`with_static_samplers`]; the setting before it comes back on drop.
+pub(crate) struct StaticSamplers(bool);
+
+impl Drop for StaticSamplers {
+    fn drop(&mut self) {
+        STATIC_SAMPLERS.set(self.0);
+    }
+}
+
+/// `VICTORY_SAMPLERS_MADE=1`: see [`with_static_samplers`].
+fn samplers_made() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLERS_MADE").is_some_and(|v| v == "1"))
+}
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
@@ -580,7 +614,8 @@ pub(crate) fn pipeline(
         create(D3D12_CACHED_PIPELINE_STATE::default())
     };
     let wide = HSTRING::from(name);
-    let Some(library) = library() else {
+    let samplers = STATIC_SAMPLERS.get();
+    let Some(library) = library().filter(|_| !(samplers && samplers_made())) else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
@@ -921,7 +956,31 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
 
 /// Whether the title pipeline with `key` was requested in this or an earlier run.
 pub(crate) fn wanted_early(key: &str) -> bool {
-    used().as_ref().is_some_and(|s| s.contains(key))
+    static ALL: OnceLock<bool> = OnceLock::new();
+    if *ALL.get_or_init(|| std::env::var_os("VICTORY_EARLY_ALL").is_some_and(|v| v == "1")) {
+        return true;
+    }
+    used().as_ref().is_some_and(|s| s.contains(key)) || extra_early().contains(key)
+}
+
+/// Keys of another list to start early too (`VICTORY_EARLY_EXTRA`: a file of
+/// pipeline keys, one to a line, such as VIctory-BigCheese's list of
+/// 370b9e56, b4450060 and 0e3de373; off unset). Read once and never saved
+/// into this cache's own list.
+fn extra_early() -> &'static HashSet<String> {
+    static EXTRA: OnceLock<HashSet<String>> = OnceLock::new();
+    EXTRA.get_or_init(|| {
+        let Some(path) = std::env::var_os("VICTORY_EARLY_EXTRA") else { return HashSet::new() };
+        let set: HashSet<String> = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(str::to_owned)
+            .collect();
+        tracing::info!(pipelines = set.len(), path = %std::path::Path::new(&path).display(), "more title pipelines to start early (VICTORY_EARLY_EXTRA)");
+        set
+    })
 }
 
 fn order_file() -> &'static str {

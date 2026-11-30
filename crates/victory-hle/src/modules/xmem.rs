@@ -109,6 +109,7 @@ pub(crate) extern "system" fn XMemVirtualAlloc(
         }
         protect = PAGE_NOACCESS;
     }
+    let combined = asked & 0x400 != 0;
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
@@ -198,11 +199,13 @@ pub(crate) extern "system" fn XMemVirtualAlloc(
         victory_gpu::um::lazy::eager(at as usize, size, true);
     }
     if !at.is_null() && backed {
-        back(
-            at as usize,
-            asked_size.next_multiple_of(4096),
-            asked & 0x400 != 0,
-        );
+        back(at as usize, asked_size.next_multiple_of(4096), combined);
+    }
+    if !at.is_null() && placeholder && combined {
+        COMBINED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(at as usize, size);
     }
     let size = asked_size;
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
@@ -219,6 +222,19 @@ pub(crate) extern "system" fn XMemVirtualAlloc(
 }
 
 static BACKED: Mutex<BTreeMap<usize, (usize, u32)>> = Mutex::new(BTreeMap::new());
+
+/// The title's reservations for physical pages that it asked for as
+/// write-combined: base and bytes.
+static COMBINED: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+fn combined_at(at: usize) -> bool {
+    COMBINED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(..=at)
+        .next_back()
+        .is_some_and(|(&base, &size)| at - base < size)
+}
 
 fn back(at: usize, size: usize, combined: bool) {
     let Some((id, _)) = victory_gpu::um::pool(size as u64, combined) else {
@@ -503,15 +519,39 @@ struct Section {
     handle: HANDLE,
     um: u32,
     pages: usize,
+    home: Mutex<Home>,
+}
+
+/// Where a section's pool lies: it may still move to the card until its
+/// pages are first mapped or written, since nothing holds an address of it
+/// before that.
+struct Home {
     /// The driver's view of the whole pool.
     window: usize,
+    settled: bool,
 }
 
 impl Section {
     /// Where bytes of `n` pages from page `index` on can be written,
     /// whether or not the pages are mapped anywhere.
     fn window(&self, index: usize, n: usize) -> Option<usize> {
-        (index + n <= self.pages && self.window != 0).then(|| self.window + index * PAGE)
+        let mut home = self.home.lock().unwrap_or_else(|e| e.into_inner());
+        home.settled = true;
+        (index + n <= self.pages && home.window != 0).then(|| home.window + index * PAGE)
+    }
+
+    /// Called before pages of the section are first mapped, at `at`: memory
+    /// the title maps write-combined is the card's own, as its committed
+    /// write-combined memory is (`back`).
+    fn settle(&self, at: usize) {
+        let mut home = self.home.lock().unwrap_or_else(|e| e.into_inner());
+        if std::mem::replace(&mut home.settled, true) || !combined_at(at) {
+            return;
+        }
+        if let Some(window) = victory_gpu::um::pool_to_card(self.um) {
+            home.window = window;
+            victory_gpu::um::lazy::warm_pool(self.um);
+        }
     }
 }
 
@@ -548,6 +588,48 @@ struct Pages {
     pages: HashMap<usize, Slice>,
 }
 
+/// The first page number given out; 0 stays unused.
+const FIRST_PAGE: usize = 0x10_0000;
+/// Numbers from here on do not survive the title's 21-bit `number >> 4`
+/// ([`FRAMES`]).
+const PAGE_LIMIT: usize = 1 << 25;
+
+impl Pages {
+    /// The first of `n` numbers, [`FRAMES`] apart, for new pages: after the
+    /// last given while they fit the title's 21 bits (as before), then the
+    /// lowest run of `n` freed ones. `None` if there is no such run.
+    fn take(&mut self, n: usize) -> Option<usize> {
+        let len = n.checked_mul(FRAMES)?;
+        let end = self.next_page.checked_add(len);
+        if let Some(end) = end.filter(|&end| end <= PAGE_LIMIT) {
+            let first = self.next_page;
+            self.next_page = end;
+            return Some(first);
+        }
+        static REUSING: std::sync::Once = std::sync::Once::new();
+        REUSING.call_once(|| {
+            tracing::info!("page numbers reach the title's 21 bits: freed ones given again");
+        });
+        let mut used: Vec<usize> = self.pages.keys().copied().collect();
+        used.sort_unstable();
+        free_run(used, len)
+    }
+}
+
+/// The lowest `start` from [`FIRST_PAGE`] where `len` (a multiple of
+/// [`FRAMES`]) numbers up to [`PAGE_LIMIT`] are all outside `used`
+/// (sorted).
+fn free_run(used: impl IntoIterator<Item = usize>, len: usize) -> Option<usize> {
+    let mut start = FIRST_PAGE;
+    for at in used.into_iter().chain([PAGE_LIMIT]) {
+        if at.checked_sub(start).is_some_and(|gap| gap >= len) {
+            return Some(start);
+        }
+        start = start.max(at.checked_add(FRAMES)?);
+    }
+    None
+}
+
 impl Slice {
     /// The addresses the title sees this page at.
     fn shown(&self) -> Vec<usize> {
@@ -570,8 +652,8 @@ fn physical() -> MutexGuard<'static, Physical> {
 /// where both are.
 static PAGES: LazyLock<RwLock<Pages>> = LazyLock::new(|| {
     RwLock::new(Pages {
-        // Page numbers are opaque to titles; 0 stays unused.
-        next_page: 0x10_0000,
+        // Page numbers are opaque to titles.
+        next_page: FIRST_PAGE,
         pages: HashMap::new(),
     })
 });
@@ -621,11 +703,20 @@ pub(crate) extern "system" fn XMemAllocatePhysicalPages(
         handle,
         um: id,
         pages: n,
-        window,
+        home: Mutex::new(Home {
+            window,
+            settled: false,
+        }),
     });
     let mut table = page_table_mut();
-    let first = table.next_page;
-    table.next_page += n * FRAMES;
+    let Some(first) = table.take(n) else {
+        drop(table);
+        // The title keeps 21 bits of a number (`FRAMES`).
+        tracing::warn!(n, "XMemAllocatePhysicalPages: out of page numbers");
+        // SAFETY: checked non-null. The section goes with `section`.
+        unsafe { count.write(0) };
+        return 0;
+    };
     for index in 0..n {
         let slice = Slice {
             section: section.clone(),
@@ -1268,6 +1359,10 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         if kind & MEM_RELEASE != 0 {
             unback(address as usize);
             victory_gpu::um::span_gone(address as usize);
+            COMBINED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(address as usize));
         }
         victory_gpu::um::lazy::eager(address as usize, size, false);
         victory_gpu::title_memory_freed(address as usize, size);
@@ -1486,5 +1581,27 @@ mod tests {
             assert!(report.contains("Windows paging file size"));
         }
         assert!(!fallback.contains("System commit:"));
+    }
+
+    #[test]
+    fn page_numbers_freed_are_given_again_past_the_title_s_21_bits() {
+        let mut table = Pages {
+            next_page: PAGE_LIMIT - 2 * FRAMES,
+            pages: HashMap::new(),
+        };
+        // The last numbers that fit, as before.
+        assert_eq!(table.take(2), Some(PAGE_LIMIT - 2 * FRAMES));
+        assert_eq!(table.next_page, PAGE_LIMIT);
+        // Then the lowest free run, still packed into 21 bits.
+        assert_eq!(table.take(3), Some(FIRST_PAGE));
+        assert_eq!(table.take(usize::MAX), None);
+        let f = |k: usize| FIRST_PAGE + k * FRAMES;
+        assert_eq!(free_run([f(0), f(1), f(3)], FRAMES), Some(f(2)));
+        assert_eq!(free_run([f(0), f(1), f(3)], 2 * FRAMES), Some(f(4)));
+        assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE), Some(FIRST_PAGE));
+        assert_eq!(free_run([f(0)], PAGE_LIMIT - FIRST_PAGE), None);
+        assert_eq!(free_run([], PAGE_LIMIT - FIRST_PAGE + FRAMES), None);
+        let p = free_run([PAGE_LIMIT - FRAMES], FRAMES).unwrap();
+        assert_eq!((p >> 4 & 0x1f_ffff) << 4, p);
     }
 }

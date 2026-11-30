@@ -112,8 +112,29 @@ pub const RECORD_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 pub const RECORD_SLOTS: u32 = (1 << 20) - 1;
 pub const RECORDS_ENTRIES: u32 = 1 << 20;
 pub const RECORDS_SHAPES: u32 = 1 << 22;
-pub const RECORDS_REVISION: u32 = 8;
+pub const RECORDS_REVISION: u32 = 9;
 pub const RECORD_TWINS: u32 = 1 << 21;
+pub const RECORD_PLACES: u32 = 1 << 22;
+pub(crate) const RECORD_PLACE_SHIFT: u32 = 10;
+pub(crate) const RECORD_PLACE_MIX: [u32; 6] = [
+    0x9E37_79B1,
+    0x85EB_CA77,
+    0x2C1B_3C6D,
+    0x7FEB_352D,
+    0x846C_A68B,
+    0xC2B2_AE3D,
+];
+
+pub fn record_places(first: u32, second: u32) -> [u32; 2] {
+    let [a, b, c, d, e, f] = RECORD_PLACE_MIX;
+    let x = first.wrapping_mul(a) ^ second.wrapping_mul(b);
+    let x = (x ^ x >> 15).wrapping_mul(c);
+    let y = (first ^ first >> 16)
+        .wrapping_mul(d)
+        .wrapping_add(second.wrapping_mul(e));
+    let y = (y ^ y >> 15).wrapping_mul(f);
+    [x >> RECORD_PLACE_SHIFT, y >> RECORD_PLACE_SHIFT]
+}
 
 static RECORDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TWINS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -133,11 +154,20 @@ pub fn set_records(first: u32) {
 pub fn records() -> u32 {
     RECORDS.load(std::sync::atomic::Ordering::Relaxed)
 }
+/// [`RootType::Other`] user words the host fills with the console address
+/// of the bound view heap's (and sampler heap's) first descriptor, low 32
+/// bits: a descriptor the code loads through an address it read from memory
+/// (a table the title keeps in its constant data, P.4) is at
+/// `(address - start) / size` in that heap.
+pub const USER_VIEW_HEAP_START: u32 = 0x108;
+pub const USER_SAMPLER_HEAP_START: u32 = 0x109;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub(crate) const RAW_BUFFERS: u64 = 1 << 4;
     pub(crate) const DOUBLES: u64 = 1 << 2;
+    /// ForceEarlyDepthStencil in the DXIL entry properties.
+    pub(crate) const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub(crate) const STENCIL_REF: u64 = 1 << 11;
     pub(crate) const TYPED_UAV_LOADS: u64 = 1 << 13;
     /// Unordered views in a vertex, geometry or mesh program.
@@ -937,6 +967,7 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        self.m.single_latches();
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());

@@ -3,6 +3,9 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "$0")")/env.sh"
 sdk=$root/deps/msvc
 if [ ! -d "$sdk/VC" ]; then echo "no sdk: run $root/setup.sh sdk"; exit 1; fi
+# rustc/clang-cl flags are split on whitespace: use a space-free symlink to the SDK
+link=$HOME/.cache/victory-msvc
+case "$sdk" in *" "*) ln -sfn "$sdk" "$link"; sdk=$link;; esac
 export CARGO_BUILD_TARGET=x86_64-pc-windows-msvc
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target}
 export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link

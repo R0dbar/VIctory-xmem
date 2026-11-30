@@ -28,6 +28,8 @@ pub mod console;
 mod copystat;
 #[cfg(windows)]
 mod cores;
+#[cfg(windows)]
+mod debug_hud;
 pub(crate) mod descriptor;
 pub mod device;
 #[cfg(windows)]
@@ -38,7 +40,10 @@ pub mod external;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 pub(crate) mod fence;
+#[cfg(windows)]
+mod framegen;
 pub mod frame;
+pub mod frametime;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod gpuvm;
 #[cfg(windows)]
@@ -49,6 +54,7 @@ mod indirect;
 mod inplace;
 #[cfg(windows)]
 mod jobs;
+mod kept; // VICTORY_SHRINK_KEPT=1 (off): room only a burst needed, given back
 #[cfg(windows)]
 mod lightprobe;
 pub(crate) mod list;
@@ -118,9 +124,17 @@ mod probe;
 mod records;
 #[cfg(windows)]
 pub mod um;
+#[cfg(windows)]
+mod wine;
+
+/// The F1 settings menu is shown: the title takes no keyboard or mouse while
+/// it is (`victory-hle`'s input module reads it). Dolores c9cf41a2.
+pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use host::{early as host_early, prepare as prepare_host};
 
 /// What the frame is at (`copystat::phase`), for the sampling profiler.
 #[cfg(all(windows, feature = "diagnostics"))]

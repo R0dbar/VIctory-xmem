@@ -65,6 +65,17 @@ struct Ray {
     inverse: [V; 3],
 }
 
+/// `VICTORY_BVH_MISS=1` (off by default; Vertex bdf40083 from VIctory-NVIDIA
+/// 24a479d): the node test misses every node. While the structure builder is
+/// off the structures are never built, and a walk of what lies in their
+/// memory is not the console's: every box returns no child and every
+/// triangle the triangle miss, so a walk ends at its first node and passes
+/// that trace rays write "nothing hit". Part of the shader cache key.
+fn bvh_miss() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1"))
+}
+
 impl<'a> Lower<'a> {
     /// `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`.
     pub(super) fn bvh(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -141,6 +152,20 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
+        if super::bvh_no_hit() {
+            // No structures: a box enters no child, anything else is missed.
+            // Nothing is read, and nothing is asked of the directory.
+            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let none = self.s.m.i32(bvh::NONE);
+            for (k, miss) in bvh::MISS.into_iter().enumerate() {
+                let miss = self.s.m.i32(miss.to_bits());
+                let r = self.s.m.select(c, is_box, none, miss);
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         let at = match nodes {
             BvhNodes::Resource => {
                 let src = self
@@ -185,6 +210,13 @@ impl<'a> Lower<'a> {
         if self.ray_probe {
             self.ray_probe_increment(0, None);
         }
+        let probed = if self.loop_probe {
+            let visit = self.loop_probe_count(crate::emit::loop_probe::VISITS);
+            let raw = self.bvh_node_words(at, None, 0, 4);
+            Some((visit, raw))
+        } else {
+            None
+        };
         let head = self.cur;
         let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
         let kind = self.s.m.bin(head, Bin::And, pointer, k7);
@@ -200,11 +232,15 @@ impl<'a> Lower<'a> {
             .m
             .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
         self.cur = box_block;
-        let boxes = self.bvh_boxes(at, kind, &ray, sort);
+        let boxes = if bvh_miss() { [self.s.m.i32(bvh::NONE); 4] } else { self.bvh_boxes(at, kind, &ray, sort) };
         let box_end = self.cur;
         self.s.m.terminate(box_end, Term::Br(join));
         self.cur = triangle_block;
-        let triangle = self.bvh_triangle(at, kind, &ray);
+        let triangle = if bvh_miss() {
+            bvh::MISS.map(|f| self.s.m.i32(f.to_bits()))
+        } else {
+            self.bvh_triangle(at, kind, &ray)
+        };
         if self.ray_probe {
             self.ray_probe_triangle(at, [pointer, pointer_high.unwrap_or(zero)], &ray, triangle);
         }
@@ -227,6 +263,28 @@ impl<'a> Lower<'a> {
                 ],
             );
             results.push((phi, zero));
+        }
+        if let Some((visit, raw)) = probed {
+            use crate::emit::loop_probe::{RING, RING_SLOTS, RING_WORDS};
+            let mask = self.s.m.i32(RING_SLOTS - 1);
+            let slot = self.s.m.bin(self.cur, Bin::And, visit, mask);
+            let lane = self.lane_index();
+            let mut words = vec![lane, visit, pointer, self.as_int(ray.extent)];
+            words.extend(results.iter().map(|r| r.0));
+            words.extend(raw);
+            for (k, w) in words.into_iter().enumerate() {
+                self.loop_probe_store_at(RING, slot, RING_WORDS, k as u32, w);
+            }
+            let mut ray_words = vec![pointer_high.unwrap_or(zero)];
+            for &f in ray.origin.iter().chain(&ray.direction).chain(&ray.inverse) {
+                ray_words.push(self.as_int(f));
+            }
+            if let NodeAt::Memory { low, high, .. } = at {
+                ray_words.extend([low, high]);
+            }
+            for (k, w) in ray_words.into_iter().enumerate() {
+                self.loop_probe_store(crate::emit::loop_probe::NODE + k as u32, w);
+            }
         }
         let results = self.end_guarded(gate, &results);
         for (k, &r) in results.iter().enumerate() {
