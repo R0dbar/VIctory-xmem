@@ -71,3 +71,24 @@ mod tests {
         assert!(super::parse("_UNDERWATER").is_none());
     }
 }
+
+#[cfg(test)]
+mod probe {
+    /// The translation of the container `VICTORY_BLANK_PROBE` names, by its
+    /// hash: run with and without `VICTORY_SHADER_BLANK` to see it apply.
+    #[test]
+    fn blank_probe() {
+        let Some(path) = std::env::var_os("VICTORY_BLANK_PROBE") else {
+            return;
+        };
+        crate::emit::set_view_heap_limit(2_097_151);
+        let bytes = std::fs::read(path).unwrap();
+        let shader = crate::emit::translate(&bytes).unwrap();
+        eprintln!(
+            "applies {} dxil {} bytes {}",
+            super::applies_to(&bytes),
+            shader.dxil.len(),
+            blake3::hash(&shader.dxil).to_hex()
+        );
+    }
+}
