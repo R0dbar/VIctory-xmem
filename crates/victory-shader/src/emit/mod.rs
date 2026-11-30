@@ -96,6 +96,7 @@ mod own_bits;
 mod permlane_tests;
 #[cfg(all(test, windows))]
 mod probe_tests;
+pub mod blank;
 pub mod ray_probe;
 mod rect;
 mod sampler;
@@ -759,6 +760,7 @@ fn emit_program(
         write_pages::applies_to(c.bytes),
         ray_probe::applies_to(c.bytes),
         sick::applies_to(c.bytes),
+        blank::applies_to(c.bytes),
     )?;
     let wave_size = l.wave_size;
     let shader = HostShader {

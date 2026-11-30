@@ -181,6 +181,9 @@ fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
     if victory_shader::emit::ray_probe::applies_to(container) {
         key = blake3::derive_key(victory_shader::emit::ray_probe::REVISION, build);
     }
+    if victory_shader::emit::blank::applies_to(container) {
+        key = blake3::derive_key(&victory_shader::emit::blank::revision(), build);
+    }
     if victory_shader::emit::sick::applies_to(container) {
         key = blake3::derive_key(&victory_shader::emit::sick::revision(), build);
     }

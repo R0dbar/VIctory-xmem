@@ -92,7 +92,7 @@ enum Stop {
 
 #[cfg(test)]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    lower_with_exits(parts, false, false, false, false)
+    lower_with_exits(parts, false, false, false, false, false)
 }
 
 pub(super) fn lower_with_exits(
@@ -101,8 +101,17 @@ pub(super) fn lower_with_exits(
     pages: bool,
     ray_probe: bool,
     sick: bool,
+    blank: bool,
 ) -> Result<Lowered, ShaderError> {
-    lower_mode(parts, counted_in_threads(parts), exits, pages, ray_probe, sick)
+    lower_mode(
+        parts,
+        counted_in_threads(parts),
+        exits,
+        pages,
+        ray_probe,
+        sick,
+        blank,
+    )
 }
 
 /// Whether the title dispatches the program by a count of threads whose last
@@ -132,7 +141,7 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// bc3cd4b0, which does so for two of the programs by their digests).
 #[cfg(test)]
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
-    lower_mode(parts, counted, false, false, false, false)
+    lower_mode(parts, counted, false, false, false, false, false)
 }
 
 fn lower_mode(
@@ -142,6 +151,7 @@ fn lower_mode(
     pages: bool,
     ray_probe: bool,
     sick: bool,
+    blank: bool,
 ) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
@@ -149,6 +159,7 @@ fn lower_mode(
         lower.write_pages = pages;
         lower.ray_probe = ray_probe;
         lower.sick = sick && lower.s.pixel;
+        lower.blank = blank;
         match lower.run(counted, exits) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
@@ -439,6 +450,8 @@ struct Lower<'a> {
     ray_probe: bool,
     sick: bool,
     sick_marks: HashMap<u8, V>,
+    /// `VICTORY_SHADER_BLANK` applies (see [`super::blank`]).
+    blank: bool,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -2340,6 +2353,7 @@ impl<'a> Lower<'a> {
             ray_probe: false,
             sick: false,
             sick_marks: HashMap::new(),
+            blank: false,
         }
     }
 
@@ -8639,6 +8653,16 @@ impl<'a> Lower<'a> {
         match src {
             Source::Loaded { load, first } => {
                 let entry = self.s.entry;
+                // `VICTORY_SHADER_BLANK`: this view reads the null slot.
+                let null = super::shader::view_heap_limit();
+                if self.blank
+                    && !sampler
+                    && null != 0
+                    && self.table_place(src).is_some_and(super::blank::blanked)
+                {
+                    let slot = self.s.m.i32(null);
+                    return Ok(self.s.heap_handle_at(entry, slot, false, false, props, true));
+                }
                 if super::shader::records() != 0
                     && !sampler
                     && let Some(&h) = self.handles.get(&(entry, *load, *first, sampler, props))
