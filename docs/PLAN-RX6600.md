@@ -2,7 +2,7 @@
 
 Meta: la partida carga y aguanta 5 minutos sin corromperse ni agotar la VRAM.
 
-**Estado (2026-11-30): meta cumplida en 7 de 7 ejecuciones** (`trial5`, `ref2`, `p8`, `p9`, `p8b`, `p13`, `t1`).
+**Estado (2026-11-30): meta cumplida en 8 de 8 ejecuciones** (`trial5`, `ref2`, `p8`, `p9`, `p8b`, `p13`, `t1`, `t2`).
 
 ## Punto de partida (2026-11-30, antes de los puntos 1-5)
 
@@ -146,6 +146,12 @@ recorridos de rayos (eso es `VICTORY_BVH_MISS`).
 Aguantó los 5 minutos. Capturas de 60, 180 y 300 s sin diferencias visibles frente a `p8`. Una sola
 ejecución. **Activado en `run.conf`** el 2026-12-01.
 
+### `t2-bvhmiss`: `VICTORY_BVH_MISS=1` sobre `RT_MISS` (2026-12-01)
+
+La prueba de nodos de rayos falla siempre. 55 ms/frame frente a 53 en `t1`, espera a la GPU 33,9 frente a
+34,2: sin mejora medible. Capturas sin diferencias visibles. Aguantó los 5 minutos. Rehace pipelines en la
+primera ejecución (unos 2,5 min). **No activado.**
+
 ### `run.conf` vigente (ignorado por git)
 
 `NATIVE=1`, `VICTORY_RENDER_SCALE=0.67`, `VICTORY_BVH_BUILDER=0`, `VICTORY_BVH_IN_PLACE=0`,
@@ -155,7 +161,7 @@ ejecución. **Activado en `run.conf`** el 2026-12-01.
 
 ## Siguiente
 
-1. `VICTORY_RT_MISS=1`: activado (4-6 ms menos). En prueba: `VICTORY_BVH_MISS=1` encima.
+1. `VICTORY_RT_MISS=1`: activado (4-6 ms menos). `VICTORY_BVH_MISS=1` no añade nada.
 2. Medir con `VICTORY_RENDER_SCALE=0.5` cuánto del cómputo depende de los píxeles.
 3. `VICTORY_HOIST_LOADS=1`: optimización de shaders de cómputo ya incluida y apagada.
 4. Puntos 7 (GTT, `sudo`), 11 y 12 (streaming), 9 y 10 (traductor).
