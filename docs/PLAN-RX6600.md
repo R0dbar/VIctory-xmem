@@ -2,6 +2,8 @@
 
 Meta: la partida carga y aguanta 5 minutos sin corromperse ni agotar la VRAM.
 
+**Estado (2026-11-30): meta cumplida en 7 de 7 ejecuciones** (`trial5`, `ref2`, `p8`, `p9`, `p8b`, `p13`, `t1`).
+
 ## Punto de partida (2026-11-30, antes de los puntos 1-5)
 
 Escenas con más de 1.000 draws.
@@ -20,19 +22,19 @@ Límite crítico: la VRAM. Las tres últimas pruebas acabaron en `pin failed`.
 
 | # | Problema | Breve descripción | Salida planteada | Coste | Mejora | Evidencia | Estado |
 |---|---|---|---|---|---|---|---|
-| 1 | Resolución interna al máximo | `NATIVE=1` renderiza a 1080p; render targets ~1,8 GB | `VICTORY_RENDER_SCALE=0.67` | Almost None | High | Consumo medido; ganancia estimada | Aplicado, por probar |
-| 2 | Draws descartados sin desglose | El contador suma causas distintas | Registrar la causa de cada descarte | Almost None | High | `draw.rs` | Aplicado, por probar |
-| 3 | Memoria del título en 8 GB | Mínimo fijo de 1 GB de VRAM para el título | `VICTORY_TITLE_VRAM_MB` (probar 384) | Low | High | `um.rs` | Aplicado, por probar |
-| 4 | Presupuesto de VRAM no respetado | El hueco en bloques cuenta como sitio libre | `VICTORY_ROOM_REAL` de foxhound | Low | High | Código; HUD 8,00 de 6,25 GB | Aplicado, por probar |
+| 1 | Resolución interna al máximo | `NATIVE=1` renderiza a 1080p; render targets ~1,8 GB | `VICTORY_RENDER_SCALE=0.67` | Almost None | High | Consumo medido | Hecho: render targets 1,47-1,59 GB (antes 1,82) |
+| 2 | Draws descartados sin desglose | El contador suma causas distintas | Registrar la causa de cada descarte | Almost None | High | `draw.rs` | Hecho: todo es `builder off` (intencionado) |
+| 3 | Memoria del título en 8 GB | Mínimo fijo de 1 GB de VRAM para el título | `VICTORY_TITLE_VRAM_MB` (probar 384) | Low | High | `um.rs` | Hecho: 144 MB del título en VRAM (antes 854) |
+| 4 | Presupuesto de VRAM no respetado | El hueco en bloques cuenta como sitio libre | `VICTORY_ROOM_REAL` de foxhound | Low | High | Código; HUD 8,00 de 6,25 GB | Aplicado; el presupuesto se sigue superando |
 | 5 | Merge sin commit ni tests | Cambios sin fijar | `cargo test` y commit en una rama | Low | High | Verificado | Hecho (ver Resultados) |
 | 6 | Merge en `0x218` | La ruta del fork RDNA2 y su lista de 623 shaders quedan sin uso | Elegir una sola ruta y probarla | Low | Low | `device.rs`; un test falla por ello | Pendiente |
-| 7 | GTT casi llena | Puede no haber sitio para desalojar VRAM | Ampliar `ttm.pages_limit` y comparar | Low | Low | Hipótesis | Pendiente |
-| 8 | Pases prescindibles | Defrag de decals y calor | `LEAVE_OUT=1` | Almost None | Low | +1,5 FPS (fork RDNA2, otra tarjeta) | Pendiente |
-| 9 | Pipelines gráficos nativos (`0x1c8`) | Más de 16.000 peticiones fallan | `VICTORY_NATIVE_GRAPHICS=1` | Almost None probar / Max arreglar | Max potencial | Fallos medidos | Pendiente |
+| 7 | GTT casi llena | Puede no haber sitio para desalojar VRAM | Ampliar `ttm.pages_limit` y comparar | Low | Low | GTT llegó a 15.045 de 15.962 MB | **Siguiente** |
+| 8 | Pases prescindibles | Defrag de decals y calor | `LEAVE_OUT=1` | Almost None | Low | `p8b`: frame 57 ms frente a 58-59 | Probado: actúa; ganancia de ~1 ms, al límite del ruido |
+| 9 | Pipelines gráficos nativos (`0x1c8`) | Más de 16.000 peticiones fallan | `VICTORY_NATIVE_GRAPHICS=1` | Almost None probar / Max arreglar | Max potencial | 34 creados, 24.122 sin pipeline | Probado: sin mejora; casi nada traduce. Coste real: Max |
 | 10 | Pipelines de cómputo nativos (`0x218`) | 2.048 fuera; con ellos imagen gris | Activar por mitades hasta hallar el fallo | High | High | Medido | Pendiente |
 | 11 | Sin alternativa con VRAM llena | Texturas esperan o se resuben | Portar `TEXTURES_IN_PC` y `TEXTURES_BACK` | High | High | Síntoma medido | Pendiente |
 | 12 | Streaming atascado | 50.936 en espera; 612.770 sin mapear | Revisar tras 3, 4 y 11 | High | High | Causa sin investigar | Pendiente |
-| 13 | Coste GPU de shaders traducidos | 31-35 ms de espera | Perfilar; `HOIST_LOADS`, `BIND_FILTER` | Max | High | Reparto sin medir | Pendiente |
+| 13 | Coste GPU de shaders traducidos | 31-35 ms de espera | Perfilar; `HOIST_LOADS`, `BIND_FILTER` | Max | High | `p13`: el cómputo del juego domina | Medido; sin optimizar |
 | 14 | Sin ray tracing | Iluminación estimada | Mantener apagado | Max | Almost None | Otros forks | Descartado |
 
 ## Notas
@@ -57,3 +59,103 @@ serie, saltando el test que tumba el proceso. Línea base: el fork RDNA2 sin nue
 
 El fallo nuestro: al fusionar quedó la forma del fork RDNA2 de dimensionar las constantes raíz de `0x218`
 (documenta un caso, media casa recortada), incompatible con la del test. Esa ruta está apagada por defecto.
+
+### Prueba `trial5` (2026-11-30, puntos 1-4 juntos)
+
+`run.conf` (ignorado por git): `NATIVE=1`, `VICTORY_RENDER_SCALE=0.67`, `VICTORY_BVH_BUILDER=0`,
+`VICTORY_BVH_IN_PLACE=0`, `VICTORY_VRAM_BUDGET_MB=6400`, `VICTORY_TITLE_VRAM_MB=384`,
+`VICTORY_AMBIENT=1.0`, `VICTORY_AMBIENT_FLOOR=0.1`. Enter automático; sin tocar el mando.
+
+| Métrica | Antes | `trial5` |
+|---|---|---|
+| Aguante tras Enter | 42 s y 67 s (`pin failed`) | **302 s**, parada por el vigilante al cumplir el objetivo |
+| Crashes / errores / `pin failed` | `pin failed` | 0 / 0 / 0 |
+| VRAM máxima | 8.145-8.154 MB | 7.966 MB (media 7.923 desde el segundo 60) |
+| GTT máxima | 13.933 MB | **15.045 MB** de 15.962 |
+| FPS medios (más de 1.000 draws) | 13,3-14,7 | 17,3 (escenas distintas; no es una comparación exacta) |
+| Tiempo por frame / espera GPU | 76-85 / 31-35 ms | 63 / 40 ms |
+| Memoria del título en VRAM | 854 MB | 144 MB |
+
+- Imagen correcta en las capturas de los segundos 15, 60, 120, 180 y 300: carga, celda, pasillo,
+  reja con objetivo y exterior. La más pesada (9.500 draws) bajó a 7,2 FPS.
+- **Descartes:** en 332 muestras, todos son `builder off` (pases de ray tracing apagados a propósito).
+  Las otras cuatro causas suman 0: no se pierde ningún draw de la imagen.
+- **Streaming:** siguen 44.183 texturas esperando memoria y 439.087 saltadas por no mapeadas.
+- No se puede atribuir la mejora a un punto concreto: se aplicaron juntos.
+
+### Mando DualShock 4 (2026-11-30)
+
+El volante G29 y un Arduino Leonardo ocupaban las ranuras 0 y 1 de XInput. En `run.conf`:
+`SDL_GAMECONTROLLER_IGNORE_DEVICES` y `SDL_JOYSTICK_IGNORE_DEVICES=0x046d/0xc260,0x2341/0x8036`.
+Con un sondeo de XInput en el prefijo del juego: antes 2 ranuras activas; después solo la 0, que se
+apaga al ignorar también el DS4 (`054c:09cc`). Comprobado jugando por el usuario.
+
+### Un cambio por prueba (2026-11-30, de 30 a 300 s tras el Enter)
+
+| Prueba | Cambio | ms/frame | FPS | Espera GPU | Draws | VRAM máx. | GTT máx. |
+|---|---|---|---|---|---|---|---|
+| `trial5` | referencia | 59 | 20,7 | 37,9 | 3.752 | 7.963 | 15.045 |
+| `ref2` | referencia | 59 | 17,3 | 37,0 | 4.821 | 7.539 | 14.449 |
+| `p8-leaveout` | `LEAVE_OUT=1` (sin efecto: otra referencia) | 58 | 17,7 | 36,8 | 4.289 | 7.625 | 14.288 |
+| `p9-nativegfx` | `VICTORY_NATIVE_GRAPHICS=1` | 58 | 17,7 | 37,4 | 4.244 | 7.514 | 14.289 |
+| `p8b-leaveout` | `LEAVE_OUT=1`, con el salto ya en release | 57 | 17,7 | 35,6 | 4.413 | 7.584 | 14.393 |
+
+- Las cuatro aguantan los 5 minutos, sin crashes, errores ni `pin failed`.
+- Ruido entre referencias: 1 ms/frame, unos 3 FPS y 450 MB de VRAM. Usar ms/frame para comparar.
+- Las escenas no siempre coinciden: `ref2` avanzó al pasillo mientras `p8` y `p9` seguían en la ventana.
+- Punto 9: `graphics_started=34`, `graphics_refused=1`, `graphics_without=24122`. 1.317 shaders no
+  traducen; los motivos principales son posición de píxel en punto fijo sin `SV_Position` (779) y una
+  dirección desde un parámetro raíz que no lo es (396), seguidos de máscaras de carril.
+
+- Punto 8 (`p8b`): para que `LEAVE_OUT` funcionara hubo que sacar el salto de pipelines de los builds
+  `diagnostics` (`pipeline.rs`, `draw.rs`). Omite alrededor de 1 dispatch por frame (sin la opción, 0).
+  Espera a la GPU: 35,6 ms frente a 36,8 en `p8`, mismas escenas. Capturas de 60, 180 y 300 s sin
+  diferencias visibles; no se ha visto una escena con calor en el exterior. No activado en `run.conf`.
+
+### Punto 13: reparto del tiempo de GPU (`p13`, 2026-12-01)
+
+Build `diag` con `VICTORY_RT_STAMPS=1 VICTORY_PASS_SAMPLE=1`, 258 informes de 30 a 300 s. Aguantó los
+5 minutos. Con esta instrumentación el frame sube a 86 ms (58 en release): valen las proporciones, no las
+cifras absolutas. Los tiempos pueden solaparse; draws y dispatches se muestrean 1 de cada 32.
+
+| Trabajo | ms/frame | Llamadas por frame |
+|---|---|---|
+| Cómputo del juego (total muestreado) | 49,2 | ~4.000 |
+| Mesh | 9,6 | ~3.700 |
+| Draws clásicos | 5,1 | ~730 |
+| Barreras de la capa | 0,3 | ~800 |
+| Programas que recorren estructuras de RT (con RT apagado) | 2,3 | ~15 |
+
+Dentro del cómputo, los pipelines más caros: `512416d975ace48b` 4,0 ms (204 llamadas),
+`f22a76fcb967ee59` 2,0 ms (1 llamada, recorre estructuras), `4a05640ec16718ad` 1,7,
+`4115dd63f99a09d7` 1,3, `3cf39f4495b908d0` 1,3, `5b6eed17c131f881` 1,1, `82a2ad6d07417d36` 1,1.
+Sin identificar por nombre.
+
+### `t1-rtmiss`: `VICTORY_RT_MISS=1` (2026-12-01)
+
+Omite los pases de skinning que solo alimentan el ray tracing (`CSComputeSkinning*`); no cambia los
+recorridos de rayos (eso es `VICTORY_BVH_MISS`).
+
+| | referencias (5 pruebas: 4 sin la opción y `p8b`) | `t1-rtmiss` |
+|---|---|---|
+| ms/frame | 57-59 | **53** |
+| FPS medios | 17,3-20,7 | 18,8 |
+| Espera a la GPU | 35,6-37,9 ms | 34,2 ms |
+| VRAM máx. | 7.539-7.963 MB | 7.688 MB |
+
+Aguantó los 5 minutos. Capturas de 60, 180 y 300 s sin diferencias visibles frente a `p8`. Una sola
+ejecución. **Activado en `run.conf`** el 2026-12-01.
+
+### `run.conf` vigente (ignorado por git)
+
+`NATIVE=1`, `VICTORY_RENDER_SCALE=0.67`, `VICTORY_BVH_BUILDER=0`, `VICTORY_BVH_IN_PLACE=0`,
+`VICTORY_VRAM_BUDGET_MB=6400`, `VICTORY_TITLE_VRAM_MB=384`, `VICTORY_AMBIENT=1.0`,
+`VICTORY_AMBIENT_FLOOR=0.1`, `VICTORY_RT_MISS=1`,
+`SDL_GAMECONTROLLER_IGNORE_DEVICES` y `SDL_JOYSTICK_IGNORE_DEVICES=0x046d/0xc260,0x2341/0x8036`.
+
+## Siguiente
+
+1. `VICTORY_RT_MISS=1`: activado (4-6 ms menos). En prueba: `VICTORY_BVH_MISS=1` encima.
+2. Medir con `VICTORY_RENDER_SCALE=0.5` cuánto del cómputo depende de los píxeles.
+3. `VICTORY_HOIST_LOADS=1`: optimización de shaders de cómputo ya incluida y apagada.
+4. Puntos 7 (GTT, `sudo`), 11 y 12 (streaming), 9 y 10 (traductor).
