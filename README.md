@@ -35,7 +35,7 @@ Settings go after the mode, or in `run.conf`:
 | `CONSOLE=series-s` | Series S profile |
 | `VICTORY_OUTPUT=2560x1440` | Render size |
 | `VICTORY_BVH_BUILDER=1` | Ray tracing |
-| `VICTORY_FSR_4K=performance` | FSR 4 to 4K, after `./setup.sh fsr4` |
+| `VICTORY_FSR_4K=performance` | FSR 4 to 4K, after `AMDXCFFX64=<amdxcffx64.dll or the Adrenalin installer> ./setup.sh fsr4` |
 | `MUTE=1` | No sound |
 
 ## Patches
