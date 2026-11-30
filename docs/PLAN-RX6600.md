@@ -2,7 +2,7 @@
 
 Meta: la partida carga y aguanta 5 minutos sin corromperse ni agotar la VRAM.
 
-**Estado (2026-11-30): meta cumplida en 8 de 8 ejecuciones** (`trial5`, `ref2`, `p8`, `p9`, `p8b`, `p13`, `t1`, `t2`).
+**Estado (2026-11-30): meta cumplida en 9 de 9 ejecuciones** (`trial5`, `ref2`, `p8`, `p9`, `p8b`, `p13`, `t1`, `t2`, `t3`).
 
 ## Punto de partida (2026-11-30, antes de los puntos 1-5)
 
@@ -152,6 +152,19 @@ La prueba de nodos de rayos falla siempre. 55 ms/frame frente a 53 en `t1`, espe
 34,2: sin mejora medible. Capturas sin diferencias visibles. Aguantó los 5 minutos. Rehace pipelines en la
 primera ejecución (unos 2,5 min). **No activado.**
 
+### `t3-scale050`: `VICTORY_RENDER_SCALE=0.5` (frente a 0,67, con `RT_MISS`)
+
+| | `t1` (0,67) | `t3` (0,5) |
+|---|---|---|
+| ms/frame | 53 | **45** |
+| FPS medios | 18,8 | 22,5 |
+| Espera a la GPU | 34,2 ms | 26,9 ms |
+| VRAM máx. | 7.688 MB | 7.471 MB |
+
+Aguantó los 5 minutos. Con un 44 % menos de píxeles la espera a la GPU baja un 21 %: una parte grande
+del trabajo no depende de la resolución. Imagen más blanda; pendiente de que el usuario la valore.
+**No activado.**
+
 ### `run.conf` vigente (ignorado por git)
 
 `NATIVE=1`, `VICTORY_RENDER_SCALE=0.67`, `VICTORY_BVH_BUILDER=0`, `VICTORY_BVH_IN_PLACE=0`,
@@ -162,6 +175,6 @@ primera ejecución (unos 2,5 min). **No activado.**
 ## Siguiente
 
 1. `VICTORY_RT_MISS=1`: activado (4-6 ms menos). `VICTORY_BVH_MISS=1` no añade nada.
-2. Medir con `VICTORY_RENDER_SCALE=0.5` cuánto del cómputo depende de los píxeles.
+2. `VICTORY_RENDER_SCALE=0.5`: medido (8 ms menos); decidir si compensa la pérdida de nitidez.
 3. `VICTORY_HOIST_LOADS=1`: optimización de shaders de cómputo ya incluida y apagada.
 4. Puntos 7 (GTT, `sudo`), 11 y 12 (streaming), 9 y 10 (traductor).
