@@ -29,7 +29,7 @@ Cada punto se mide con 302 s sin intervención, ms/frame. Ruido conocido: ±1,5 
 | 2 | Memoria write-combined en RAM sin caché | `VICTORY_TITLE_WC_RAM=1` en `um.rs` | Medio (GPU) | Lecturas nuestras en CPU mucho más lentas | **Activado** en `run.conf` |
 | 3 | SAM de RADV | Quitar `RADV_PERFTEST=nosam` | Bajo-medio | Más presión de VRAM | **Descartado:** inestable |
 | 4 | Relojes de la GPU | Medir relojes; perfil de energía 3D/alto | Bajo-medio | Cambiarlo exige `sudo` | Sin margen; no se cambió |
-| 5 | Cómputo asíncrono | Contar el trabajo de la cola de cómputo; si pesa, cola `COMPUTE` en el host | Alto si pesa | Sincronización y estados entre colas | Medido; **sin implementar** |
+| 5 | Cómputo asíncrono | Contar el trabajo de la cola de cómputo; si pesa, cola `COMPUTE` en el host | Alto si pesa | Sincronización y estados entre colas | Etapa 1 escrita; **sin probar en el juego** |
 | 6 | Reparto de hilos | Prioridades y núcleos frente a los hilos del juego | Tirones | `sched_ext` exige root | Probado en parte: sin mejora |
 | 7 | Shaders calientes | Identificar y optimizar los dispatches que dominan la GPU | Alto, coste muy alto | Imagen | Probado `RT_MISS`; desactivado |
 | 8 | Ritmo de presentación | Revisar el intervalo que pide el juego frente al nuestro | Tirones | Bajo | Probado: sin mejora |
@@ -55,7 +55,7 @@ Cada punto se mide con 302 s sin intervención, ms/frame. Ruido conocido: ±1,5 
 
 Sin probar en ningún punto: partida en movimiento.
 
-## Punto 5: qué haría falta (sin implementar)
+## Punto 5: cola de cómputo (en curso)
 
 Barrido por temas de los 5.879 ficheros y revisión de la muestra de postproceso en cadena: en la
 consola el solape entre cola gráfica y de cómputo es una práctica recomendada, y el juego dispone de
@@ -71,3 +71,24 @@ varias colas de cómputo con prioridad. Aquí:
 
 Riesgo: imagen corrupta o cuelgue de la GPU que también dibuja el escritorio. Ganancia sin estimar:
 depende de cuánto cómputo pueda solaparse de verdad, que no está medido.
+
+### Medido (versión de diagnóstico, escena inicial)
+
+- `VICTORY_CARD_SPANS=1`: los envíos de las colas de cómputo ocupan 6,2-7,7 ms de 42-46 ms de GPU
+  por frame (últimas líneas de la corrida). Es el techo de lo que puede ganar el solape.
+- `VICTORY_QUEUE_TRACE=5000`: el juego ordena las colas solo con esperas sobre memoria, y entre el
+  lanzamiento de un cómputo y la espera de su resultado deja trabajo gráfico. Hay solape posible.
+
+### Etapa 1: cola de cómputo en serie (`VICTORY_ASYNC_COMPUTE=1`, apagada)
+
+Las listas de cómputo del juego se graban como listas `COMPUTE` y van a una segunda cola. Las dos
+colas se turnan con dos cercos, así que **no hay solape ni ganancia**: sirve para ver si esas listas
+se ejecutan bien allí. Test de GPU propio: pasa. Resto: 309 pasan y los mismos 12 fallos conocidos.
+
+### Etapa 2: solape (sin escribir)
+
+- La cola gráfica espera al cómputo solo donde el juego espera un valor que ese cómputo escribe.
+- También donde un envío gráfico cambia el estado de una textura que el cómputo en vuelo usa, o
+  donde la copia previa a la memoria de la tarjeta escribe lo que ese cómputo lee.
+- El cerco de cada envío debe seguir avanzando en orden: lo señala una tercera cola que espera a
+  las dos.

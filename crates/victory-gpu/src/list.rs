@@ -240,10 +240,11 @@ pub(crate) fn idle_pool() -> (u64, u64) {
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
-fn fresh_list() -> Option<crate::host::HostList> {
+fn fresh_list(compute: bool) -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = idle.0.pop();
+        let at = idle.0.iter().rposition(|i| i.0.compute == compute);
+        let taken = at.map(|at| idle.0.swap_remove(at));
         if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
@@ -251,7 +252,7 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| h.new_list_for(compute).ok()),
     }
 }
 
@@ -262,7 +263,7 @@ fn detach_host(list: &mut List) -> Option<crate::host::HostList> {
     {
         return Some(recorded);
     }
-    let empty = fresh_list()?;
+    let empty = fresh_list(for_compute(list.kind))?;
     empty.close();
     if list.borrow_recording {
         Some(empty)
@@ -350,7 +351,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(current.compute) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -627,7 +628,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         #[cfg(windows)]
         host: crate::host::host()
             .filter(|_| !thin)
-            .and_then(|h| match h.new_list() {
+            .and_then(|h| match h.new_list_for(for_compute(kind)) {
                 Ok(list) => Some(list),
                 Err(e) => {
                     tracing::warn!(error = %e, "no host command list");
@@ -708,7 +709,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.earlier.clear();
         list.gate.clear();
         if list.borrow_recording && list.host.is_none() {
-            list.host = fresh_list();
+            list.host = fresh_list(for_compute(list.kind));
             if list.host.is_none() {
                 crate::host::fail(format_args!("no command list for the next recording"));
             }
@@ -2075,6 +2076,26 @@ fn count_dispatch(this: This) {
 }
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE`.
 const COMPUTE_LIST: u32 = 2;
+
+/// A list of ours taken up for another type of the title's list: its empty
+/// host list is changed for one of the type that fits.
+#[cfg(windows)]
+fn fit_host(list: &mut List) {
+    let compute = for_compute(list.kind);
+    if list.host.as_ref().is_some_and(|h| h.compute != compute) {
+        let Some(fresh) = fresh_list(compute) else {
+            crate::host::fail(format_args!("no command list of the type a list needs"));
+        };
+        fresh.close();
+        list.host = Some(fresh);
+    }
+}
+
+/// Whether a title's list of this type records into a host compute list.
+#[cfg(windows)]
+fn for_compute(kind: u32) -> bool {
+    kind == COMPUTE_LIST && crate::host::async_compute()
+}
 #[cfg(not(windows))]
 extern "system" fn dispatch(this: This) {
     count_dispatch(this);

@@ -1101,6 +1101,38 @@ mod tests {
         }
     }
 
+    /// Lists for the compute queue run, in their order with those for the
+    /// drawing queue.
+    #[test]
+    fn compute_lists_run_between_drawing_lists() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let (from, at) = host.upload_buffer(256).unwrap();
+        let to = host.read_back_buffer(256).unwrap();
+        // SAFETY: the upload buffer holds 256 mapped bytes.
+        unsafe { (0..256).for_each(|i| at.add(i).write(i as u8)) };
+        let lists = [true, false, true].map(|compute| host.new_list_for(compute).unwrap());
+        for (i, list) in lists.iter().enumerate() {
+            // SAFETY: an open list; both buffers live past the wait below.
+            unsafe {
+                let at = 64 * i as u64;
+                list.list.CopyBufferRegion(&to, at, &from, at, 64);
+            }
+            list.close();
+        }
+        let [a, b, c] = &lists;
+        host.execute(&[a, b, c]);
+        let mut back = std::ptr::null_mut();
+        // SAFETY: a read-back buffer of 256 bytes, written by the card before
+        // the wait in `execute` returned.
+        unsafe {
+            to.Map(0, None, Some(&mut back)).unwrap();
+            let back = std::slice::from_raw_parts(back.cast::<u8>(), 192);
+            assert!(back.iter().enumerate().all(|(i, &v)| v == i as u8), "{back:?}");
+        }
+    }
+
     /// Zeros for a title destination that went meanwhile are no fault.
     #[test]
     fn zeros_where_nothing_is_are_lost() {
@@ -1235,6 +1267,8 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
+    /// A list for the compute queue ([`async_compute`]).
+    pub(crate) compute: bool,
     #[cfg(feature = "diagnostics")]
     pub(crate) gpuvm: Mutex<crate::gpuvm::Uses>,
     pub(crate) arena_uses: std::sync::atomic::AtomicBool,
@@ -1295,6 +1329,42 @@ pub(crate) struct HostList {
     notes: std::sync::Arc<Mutex<Vec<Note>>>,
 }
 
+/// `VICTORY_ASYNC_COMPUTE=1`: the lists of the title's compute queues go to
+/// a compute queue of the host's.
+pub(crate) fn async_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_ASYNC_COMPUTE");
+        if on {
+            tracing::info!("the title's compute lists go to a host compute queue");
+        }
+        on
+    })
+}
+
+fn list_type(compute: bool) -> D3D12_COMMAND_LIST_TYPE {
+    if compute {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+}
+
+/// The host's compute queue, and the fences the two queues take turns by.
+struct ComputeQueue {
+    queue: ID3D12CommandQueue,
+    /// Reached on the drawing queue before the compute queue goes on.
+    before: ID3D12Fence,
+    /// Reached on the compute queue before the drawing queue goes on.
+    after: ID3D12Fence,
+    turns: std::sync::atomic::AtomicU64,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for ComputeQueue {}
+// SAFETY: as above.
+unsafe impl Sync for ComputeQueue {}
+
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
@@ -1307,7 +1377,11 @@ pub(crate) const ALLOCATOR_TRIM: u64 = 60;
 pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-fn allocator_refresh(slot: &mut Aged, count: &std::sync::atomic::AtomicU64) -> bool {
+fn allocator_refresh(
+    slot: &mut Aged,
+    count: &std::sync::atomic::AtomicU64,
+    kind: D3D12_COMMAND_LIST_TYPE,
+) -> bool {
     let now = now_ms();
     if now.saturating_sub(slot.1) < ALLOCATOR_TRIM * 1000 {
         return false;
@@ -1316,8 +1390,7 @@ fn allocator_refresh(slot: &mut Aged, count: &std::sync::atomic::AtomicU64) -> b
         return false;
     };
     let made: windows::core::Result<ID3D12CommandAllocator> = unsafe {
-        host.device
-            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+        host.device.CreateCommandAllocator(kind)
     };
     match made {
         Ok(fresh) => {
@@ -1356,7 +1429,11 @@ fn take_prelude(host: &Host) -> Option<Pooled> {
             .map(|at| pool.remove(at))
     };
     if let Some(mut pooled) = taken {
-        if !allocator_refresh(&mut pooled.allocator, &ALLOCATOR_TRIMS[1])
+        if !allocator_refresh(
+            &mut pooled.allocator,
+            &ALLOCATOR_TRIMS[1],
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+        )
             && let Err(e) = unsafe { pooled.allocator.0.Reset() }
         {
             fail(format_args!(
@@ -3747,11 +3824,16 @@ impl Host {
 
     /// A new list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
+        self.new_list_for(false)
+    }
+
+    /// [`Host::new_list`], with `compute` for the compute queue.
+    pub(crate) fn new_list_for(&self, compute: bool) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]
         let started = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list();
+        let list = self.make_list(compute);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -3794,18 +3876,13 @@ impl Host {
         }
     }
 
-    fn make_list(&self) -> windows::core::Result<HostList> {
+    fn make_list(&self, compute: bool) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
+            let kind = list_type(compute);
+            let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
+            let list: ID3D12GraphicsCommandList =
+                self.device.CreateCommandList(0, kind, &allocator, None)?;
             #[cfg(feature = "diagnostics")]
             self.tile(&list);
             #[cfg(feature = "diagnostics")]
@@ -3832,6 +3909,7 @@ impl Host {
                 );
             }
             Ok(HostList {
+                compute,
                 #[cfg(feature = "diagnostics")]
                 gpuvm: Mutex::default(),
                 allocator: Mutex::new((allocator, now_ms())),
@@ -4223,6 +4301,69 @@ impl Host {
         number
     }
 
+    /// Sends closed lists in their order, each run of lists of one type to
+    /// its queue. A caller holds the submission lock.
+    ///
+    /// shortcut: the two queues take turns (each waits on the card for the
+    /// other), so nothing overlaps yet; overlap needs the title's own waits
+    /// carried over to the card (docs/PLAN-GDK.md, point 5).
+    unsafe fn run_lists(&self, lists: &[Option<ID3D12CommandList>]) {
+        let compute = |list: &Option<ID3D12CommandList>| {
+            list.as_ref().is_some_and(|l| {
+                // SAFETY: a live list.
+                unsafe { l.GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE }
+            })
+        };
+        for run in lists.chunk_by(|a, b| compute(a) == compute(b)) {
+            if !compute(&run[0]) {
+                // SAFETY: closed lists, as the caller says.
+                unsafe { self.queue.ExecuteCommandLists(run) };
+                continue;
+            }
+            let Some(other) = self.compute_queue() else {
+                fail(format_args!("lists for a compute queue, and no such queue"));
+            };
+            let turn = other.turns.fetch_add(1, Ordering::Relaxed) + 1;
+            // SAFETY: closed compute lists; the fences are ours.
+            let sent = unsafe {
+                self.queue.Signal(&other.before, turn).and_then(|()| {
+                    other.queue.Wait(&other.before, turn)?;
+                    other.queue.ExecuteCommandLists(run);
+                    other.queue.Signal(&other.after, turn)?;
+                    self.queue.Wait(&other.after, turn)
+                })
+            };
+            if let Err(e) = sent {
+                fail(format_args!("the compute queue could not take its turn ({e})"));
+            }
+        }
+    }
+
+    /// The compute queue, made when first asked for.
+    fn compute_queue(&self) -> Option<&'static ComputeQueue> {
+        static QUEUE: OnceLock<Option<ComputeQueue>> = OnceLock::new();
+        QUEUE
+            .get_or_init(|| {
+                // SAFETY: plain object creation on our device.
+                let made: windows::core::Result<ComputeQueue> = unsafe {
+                    (|| {
+                        Ok(ComputeQueue {
+                            queue: self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                                ..Default::default()
+                            })?,
+                            before: self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                            after: self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                            turns: Default::default(),
+                        })
+                    })()
+                };
+                made.inspect_err(|e| tracing::warn!(error = %e, "no host compute queue"))
+                    .ok()
+            })
+            .as_ref()
+    }
+
     pub(crate) fn queue_drained<T>(&self, f: impl FnOnce() -> T) -> T {
         use windows::core::{GUID, HRESULT, Interface};
         const INTEROP: GUID = GUID::from_u128(0x39da4e09_bd1c_4198_9fae_86bbe3be41fd);
@@ -4467,7 +4608,7 @@ impl Host {
                 image_fence::sending(*submitted);
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
+                    self.run_lists(&lists[from..to]);
                     from = to;
                 }
                 self.queue.Signal(&self.fence, *submitted)
@@ -4519,7 +4660,7 @@ impl Host {
         // SAFETY: closed lists; the fence and event are ours.
         unsafe {
             image_fence::sending(*submitted);
-            self.queue.ExecuteCommandLists(&lists);
+            self.run_lists(&lists);
             self.card_sent();
             let waited = self
                 .queue
@@ -4972,7 +5113,8 @@ impl HostList {
             }
         }
         let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-        let fresh = allocator_refresh(&mut allocator, &ALLOCATOR_TRIMS[0]);
+        let kind = list_type(self.compute);
+        let fresh = allocator_refresh(&mut allocator, &ALLOCATOR_TRIMS[0], kind);
         // SAFETY: the list is not executing.
         let reset = unsafe {
             (if fresh { Ok(()) } else { allocator.0.Reset() })
