@@ -938,6 +938,14 @@ pub(crate) fn allocation_info(
     info
 }
 
+/// Whether one more block fits in the card's budget. The room test is
+/// cached for a tenth of a second, and at a cutscene's cut thousands of
+/// textures were made inside it: 5 blocks, 8,386 MB in use of 8,176, and
+/// the desktop's framebuffer could not be pinned (2026-12-01).
+fn block_fits(memory: Option<[u64; 4]>) -> bool {
+    memory.is_none_or(|[budget, used, ..]| used + BLOCK <= budget)
+}
+
 pub(crate) unsafe fn texture_with_growth(
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
@@ -967,6 +975,9 @@ pub(crate) unsafe fn texture_with_growth(
         grow,
         &mut dropped,
         || {
+            if !block_fits(crate::host::host().and_then(|h| h.video_memory())) {
+                return None;
+            }
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: BLOCK,
                 Properties: D3D12_HEAP_PROPERTIES {
@@ -1069,6 +1080,15 @@ mod tests {
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+    }
+
+    #[test]
+    fn a_block_is_not_made_past_the_budget() {
+        let mb = 1 << 20;
+        assert!(block_fits(None));
+        assert!(block_fits(Some([7400 * mb, 7336 * mb, 0, 0])));
+        assert!(!block_fits(Some([7400 * mb, 7337 * mb, 0, 0])));
+        assert!(!block_fits(Some([8176 * mb, 8386 * mb, 0, 0])));
     }
 
     /// A small piece takes the tightest hole, not the lowest range that fits.
