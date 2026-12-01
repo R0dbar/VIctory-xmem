@@ -106,6 +106,7 @@ before `run.conf`, so they go in front of the command:
 | `FFX_FG=1` *(env)* | FSR 3 frame generation in the runtime; DLLs in `deps/ffx` or `FFX_DIR` |
 | `FG=1` *(env)* | Lets the lsfg-vk layer run (it needs its own profile for `victory.exe`) |
 | `EARLY_EXTRA=1` *(env)* | Also start BigCheese's early pipeline list at creation |
+| `VICTORY_PLACED_COPIED=1` | A GPU copy into a texture also goes into the views the title placed over it before (baked prints, tattoos, make-up). Off by default |
 | `MUTE=1` | No sound |
 | `KEEP_FREE=<MiB>` | RAM kept free for the system (default 8192) |
 
