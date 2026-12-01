@@ -2,7 +2,7 @@
 
 Meta: la partida carga y aguanta 5 minutos sin corromperse ni agotar la VRAM.
 
-**Estado (2026-11-30): meta cumplida en 9 de 9 ejecuciones** (`trial5`, `ref2`, `p8`, `p9`, `p8b`, `p13`, `t1`, `t2`, `t3`).
+**Estado (2026-11-30): meta cumplida en 10 de 10 ejecuciones** (`trial5`, `ref2`, `p8`, `p9`, `p8b`, `p13`, `t1`, `t2`, `t3`, `t4`).
 
 ## Punto de partida (2026-11-30, antes de los puntos 1-5)
 
@@ -27,11 +27,11 @@ Límite crítico: la VRAM. Las tres últimas pruebas acabaron en `pin failed`.
 | 3 | Memoria del título en 8 GB | Mínimo fijo de 1 GB de VRAM para el título | `VICTORY_TITLE_VRAM_MB` (probar 384) | Low | High | `um.rs` | Hecho: 144 MB del título en VRAM (antes 854) |
 | 4 | Presupuesto de VRAM no respetado | El hueco en bloques cuenta como sitio libre | `VICTORY_ROOM_REAL` de foxhound | Low | High | Código; HUD 8,00 de 6,25 GB | Aplicado; el presupuesto se sigue superando |
 | 5 | Merge sin commit ni tests | Cambios sin fijar | `cargo test` y commit en una rama | Low | High | Verificado | Hecho (ver Resultados) |
-| 6 | Merge en `0x218` | La ruta del fork RDNA2 y su lista de 623 shaders quedan sin uso | Elegir una sola ruta y probarla | Low | Low | `device.rs`; un test falla por ello | Pendiente |
-| 7 | GTT casi llena | Puede no haber sitio para desalojar VRAM | Ampliar `ttm.pages_limit` y comparar | Low | Low | GTT llegó a 15.045 de 15.962 MB | **Siguiente** |
+| 6 | Merge en `0x218` | La ruta del fork RDNA2 y su lista de 623 shaders quedan sin uso | Elegir una sola ruta y probarla | Low | Low | `device.rs`; un test falla por ello | Hecho: queda la ruta del fork RDNA2; el test roto desaparece |
+| 7 | GTT casi llena | Puede no haber sitio para desalojar VRAM | Ampliar `ttm.pages_limit` y comparar | Low | Low | GTT llegó a 15.045 de 15.962 MB | Pendiente |
 | 8 | Pases prescindibles | Defrag de decals y calor | `LEAVE_OUT=1` | Almost None | Low | `p8b`: frame 57 ms frente a 58-59 | Probado: actúa; ganancia de ~1 ms, al límite del ruido |
 | 9 | Pipelines gráficos nativos (`0x1c8`) | Más de 16.000 peticiones fallan | `VICTORY_NATIVE_GRAPHICS=1` | Almost None probar / Max arreglar | Max potencial | 34 creados, 24.122 sin pipeline | Probado: sin mejora; casi nada traduce. Coste real: Max |
-| 10 | Pipelines de cómputo nativos (`0x218`) | 2.048 fuera; con ellos imagen gris | Activar por mitades hasta hallar el fallo | High | High | Medido | Pendiente |
+| 10 | Pipelines de cómputo nativos (`0x218`) | 2.048 fuera; con ellos imagen gris | Activar por mitades hasta hallar el fallo | High | High | Medido | En prueba (`t5`) |
 | 11 | Sin alternativa con VRAM llena | Texturas esperan o se resuben | Portar `TEXTURES_IN_PC` y `TEXTURES_BACK` | High | High | Síntoma medido | Pendiente |
 | 12 | Streaming atascado | 50.936 en espera; 612.770 sin mapear | Revisar tras 3, 4 y 11 | High | High | Causa sin investigar | Pendiente |
 | 13 | Coste GPU de shaders traducidos | 31-35 ms de espera | Perfilar; `HOIST_LOADS`, `BIND_FILTER` | Max | High | `p13`: el cómputo del juego domina | Medido; sin optimizar |
@@ -165,6 +165,16 @@ Aguantó los 5 minutos. Con un 44 % menos de píxeles la espera a la GPU baja un
 del trabajo no depende de la resolución. Imagen más blanda; pendiente de que el usuario la valore.
 **No activado.**
 
+### `t4-hoist`: `VICTORY_HOIST_LOADS=1` (2026-12-01)
+
+56 ms/frame frente a 53 en `t1`, misma espera a la GPU (34,3 / 34,2). Sin mejora. Aguantó los 5 minutos;
+rehacer los pipelines tardó unos 13 minutos. **No activado.**
+
+### Punto 6 (2026-12-01)
+
+`0x218` usa solo la ruta del fork RDNA2. Tests: `shader` 397 pasan, 4 fallos heredados; `gpu` 299 pasan,
+los mismos 12 fallos y 1 caída que antes.
+
 ### `run.conf` vigente (ignorado por git)
 
 `NATIVE=1`, `VICTORY_RENDER_SCALE=0.67`, `VICTORY_BVH_BUILDER=0`, `VICTORY_BVH_IN_PLACE=0`,
@@ -176,5 +186,5 @@ del trabajo no depende de la resolución. Imagen más blanda; pendiente de que e
 
 1. `VICTORY_RT_MISS=1`: activado (4-6 ms menos). `VICTORY_BVH_MISS=1` no añade nada.
 2. `VICTORY_RENDER_SCALE=0.5`: medido (8 ms menos); decidir si compensa la pérdida de nitidez.
-3. `VICTORY_HOIST_LOADS=1`: optimización de shaders de cómputo ya incluida y apagada.
+3. `VICTORY_HOIST_LOADS=1`: probado, sin mejora.
 4. Puntos 7 (GTT, `sudo`), 11 y 12 (streaming), 9 y 10 (traductor).
