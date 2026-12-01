@@ -2,7 +2,7 @@
 
 Meta: la partida carga y aguanta 5 minutos sin corromperse ni agotar la VRAM.
 
-**Estado (2026-11-30): meta cumplida en 10 de 10 ejecuciones** (`trial5`, `ref2`, `p8`, `p9`, `p8b`, `p13`, `t1`, `t2`, `t3`, `t4`).
+**Estado (2026-11-30): meta de 5 minutos cumplida en 11 de 11 ejecuciones** (`t5` con la imagen rota).
 
 ## Punto de partida (2026-11-30, antes de los puntos 1-5)
 
@@ -31,7 +31,7 @@ Límite crítico: la VRAM. Las tres últimas pruebas acabaron en `pin failed`.
 | 7 | GTT casi llena | Puede no haber sitio para desalojar VRAM | Ampliar `ttm.pages_limit` y comparar | Low | Low | GTT llegó a 15.045 de 15.962 MB | Pendiente |
 | 8 | Pases prescindibles | Defrag de decals y calor | `LEAVE_OUT=1` | Almost None | Low | `p8b`: frame 57 ms frente a 58-59 | Probado: actúa; ganancia de ~1 ms, al límite del ruido |
 | 9 | Pipelines gráficos nativos (`0x1c8`) | Más de 16.000 peticiones fallan | `VICTORY_NATIVE_GRAPHICS=1` | Almost None probar / Max arreglar | Max potencial | 34 creados, 24.122 sin pipeline | Probado: sin mejora; casi nada traduce. Coste real: Max |
-| 10 | Pipelines de cómputo nativos (`0x218`) | 2.048 fuera; con ellos imagen gris | Activar por mitades hasta hallar el fallo | High | High | Medido | En prueba (`t5`) |
+| 10 | Pipelines de cómputo nativos (`0x218`) | 2.048 fuera; con ellos imagen gris | Activar por mitades hasta hallar el fallo | High | High | `t5`: 625 creados; la cara se corrompe | Probado: imagen rota; sin activar. Falta aislar el shader (High) |
 | 11 | Sin alternativa con VRAM llena | Texturas esperan o se resuben | Portar `TEXTURES_IN_PC` y `TEXTURES_BACK` | High | High | Síntoma medido | Pendiente |
 | 12 | Streaming atascado | 50.936 en espera; 612.770 sin mapear | Revisar tras 3, 4 y 11 | High | High | Causa sin investigar | Pendiente |
 | 13 | Coste GPU de shaders traducidos | 31-35 ms de espera | Perfilar; `HOIST_LOADS`, `BIND_FILTER` | Max | High | `p13`: el cómputo del juego domina | Medido; sin optimizar |
@@ -174,6 +174,16 @@ rehacer los pipelines tardó unos 13 minutos. **No activado.**
 
 `0x218` usa solo la ruta del fork RDNA2. Tests: `shader` 397 pasan, 4 fallos heredados; `gpu` 299 pasan,
 los mismos 12 fallos y 1 caída que antes.
+
+### `t5-nativecs`: `VICTORY_NATIVE_COMPUTE=1` (punto 10, 2026-12-01)
+
+625 pipelines creados, 0 rechazados. A los 60 s la cara del personaje está rota (solo ojos y dientes):
+al menos un programa se traduce o se ejecuta mal. 54 ms/frame frente a 53 en `t1`, espera a la GPU 35,5
+frente a 34,2: **tampoco hay ganancia**. Aguantó los 5 minutos. Solo hay capturas hasta los 60 s (la
+ventana dejó de tener el foco). **No activado.**
+
+Para aislar el fallo: dividir `config/native-compute.txt` por mitades con `VICTORY_NATIVE_COMPUTE_ONLY`
+(unas 10 pruebas). Sin ganancia de rendimiento, solo se justificaría por calidad de imagen.
 
 ### `run.conf` vigente (ignorado por git)
 
