@@ -63,7 +63,7 @@ El fallo nuestro: al fusionar quedó la forma del fork RDNA2 de dimensionar las 
 ### Prueba `trial5` (2026-11-30, puntos 1-4 juntos)
 
 `run.conf` (ignorado por git): `NATIVE=1`, `VICTORY_RENDER_SCALE=0.67`, `VICTORY_BVH_BUILDER=0`,
-`VICTORY_BVH_IN_PLACE=0`, `VICTORY_VRAM_BUDGET_MB=6400`, `VICTORY_TITLE_VRAM_MB=384`,
+`VICTORY_BVH_IN_PLACE=0`, `VICTORY_TEXTURE_MAX=1024`, `VICTORY_TITLE_VRAM_MB=384`,
 `VICTORY_AMBIENT=1.0`, `VICTORY_AMBIENT_FLOOR=0.1`. Enter automático; sin tocar el mando.
 
 | Métrica | Antes | `trial5` |
@@ -185,11 +185,26 @@ ventana dejó de tener el foco). **No activado.**
 Para aislar el fallo: dividir `config/native-compute.txt` por mitades con `VICTORY_NATIVE_COMPUTE_ONLY`
 (unas 10 pruebas). Sin ganancia de rendimiento, solo se justificaría por calidad de imagen.
 
+## Cambio de prioridad (2026-12-01): fidelidad gráfica antes que FPS
+
+Regresión introducida por este plan y corregida: con `VICTORY_VRAM_BUDGET_MB=6400` el uso superaba el
+97 % del presupuesto recortado, así que `over_cap` limitaba **toda textura a 256 px** y `ROOM_REAL`
+negaba sitio a texturas nuevas (desde `trial4`). Las caras destrozadas de `t5` son de
+`VICTORY_NATIVE_COMPUTE=1` (no activado); en ese log no aparece `61e54e90adccaf6a`, el shader de formas
+de la cabeza según VIctory-AMD (relación sin demostrar).
+
+### `f1-fidelity`: texturas a 1024, sin recorte de VRAM ni `RT_MISS`
+
+302 s, 57 ms/frame, 0 shaders sin traducir, VRAM máx. 7.987 MB (**189 MB de margen**), GTT 14.528 MB.
+Capturas a resolución completa cada 15 s: caras con forma y piel correctas. Duda abierta: bordes dentados
+en lo visto a través del cristal con alambrada (refracción del juego o fallo del pase).
+**Es la configuración activa.**
+
 ### `run.conf` vigente (ignorado por git)
 
 `NATIVE=1`, `VICTORY_RENDER_SCALE=0.67`, `VICTORY_BVH_BUILDER=0`, `VICTORY_BVH_IN_PLACE=0`,
-`VICTORY_VRAM_BUDGET_MB=6400`, `VICTORY_TITLE_VRAM_MB=384`, `VICTORY_AMBIENT=1.0`,
-`VICTORY_AMBIENT_FLOOR=0.1`, `VICTORY_RT_MISS=1`,
+`VICTORY_TEXTURE_MAX=1024`, `VICTORY_TITLE_VRAM_MB=384`, `VICTORY_AMBIENT=1.0`,
+`VICTORY_AMBIENT_FLOOR=0.1` (sin `VRAM_BUDGET_MB` ni `RT_MISS`),
 `SDL_GAMECONTROLLER_IGNORE_DEVICES` y `SDL_JOYSTICK_IGNORE_DEVICES=0x046d/0xc260,0x2341/0x8036`.
 
 ## Siguiente
