@@ -3020,6 +3020,14 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     blocked_by(&joined, next, false).is_none()
 }
 
+#[cfg(feature = "diagnostics")]
+impl HostList {
+    /// Where its bottom-of-pipe writes go.
+    pub(crate) fn written_at(&self) -> Vec<usize> {
+        self.deferred().writes.iter().map(|w| w.0).collect()
+    }
+}
+
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
 pub(crate) fn will_meet(list: &HostList, wait: &crate::list::ValueWait) -> bool {
     let (address, bytes) = wait.place();

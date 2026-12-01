@@ -696,6 +696,10 @@ impl Work for Job {
                 tracing::warn!("a queue still stood at a wait at a present: it was not met")
             });
         }
+        // 2: `D3D12_COMMAND_LIST_TYPE_COMPUTE`.
+        #[cfg(feature = "diagnostics")]
+        crate::host::spans::from_compute_queue(matches!(&self,
+            Job::Run(queue, ..) | Job::Joined(queue, ..) if super::queue(*queue as This).kind == 2));
         match self {
             // (A folded one is unfolded, never done.)
             Job::Wait(..) | Job::Value(..) | Job::Lists(..) => {}
@@ -927,7 +931,42 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
             jobs.push(Job::Run(queue, taken, order));
         }
     }
+    #[cfg(feature = "diagnostics")]
+    trace(super::queue(this).kind, &jobs);
     jobs
+}
+
+/// Diagnostics (`VICTORY_QUEUE_TRACE=<frame>`): for three frames from that one
+/// on, what each queue is given, with the memory values it waits for and
+/// writes: whether graphics work stands between a compute submission and the
+/// wait for what it wrote (docs/PLAN-GDK.md, point 5).
+#[cfg(feature = "diagnostics")]
+fn trace(kind: u32, jobs: &[Job]) {
+    static FROM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let Some(from) = *FROM.get_or_init(|| std::env::var("VICTORY_QUEUE_TRACE").ok()?.parse().ok())
+    else {
+        return;
+    };
+    let frame = super::presented();
+    if !(from..from + 3).contains(&frame) {
+        return;
+    }
+    for job in jobs {
+        match job {
+            Job::Value(wait) => {
+                let (at, _) = wait.place();
+                tracing::info!(frame, kind, at, "queue trace: wait");
+            }
+            Job::Run(_, lists, order) => {
+                let writes: Vec<usize> = order
+                    .iter()
+                    .flat_map(|&i| lists[i].host().written_at())
+                    .collect();
+                tracing::info!(frame, kind, lists = order.len(), ?writes, "queue trace: run");
+            }
+            _ => {}
+        }
+    }
 }
 
 pub(super) fn map(

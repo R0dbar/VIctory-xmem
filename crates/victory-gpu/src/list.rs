@@ -1558,7 +1558,7 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 /// host follows one: the counts are threads, not groups (`draw.rs`
 /// `THREAD_DIMENSIONS`; the ray-tracing structure builder dispatches this way).
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
-    count_dispatch();
+    count_dispatch(this);
     #[cfg(windows)]
     with_state(this, |list, s| s.dispatch(list, x, y, z, flags));
     #[cfg(not(windows))]
@@ -1885,7 +1885,7 @@ mod state {
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
-        super::count_dispatch();
+        super::count_dispatch(this);
         with_state(this, |list, s| s.dispatch(list, x, y, z, 0));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
@@ -2058,13 +2058,26 @@ pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    TOTALS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+fn count_dispatch(this: This) {
+    use std::sync::atomic::Ordering::Relaxed;
+    DISPATCHES.fetch_add(1, Relaxed);
+    let all = TOTALS[1].fetch_add(1, Relaxed) + 1;
+    // How much of the compute the title gives its compute queues: the host
+    // runs it all on one direct queue (docs/PLAN-GDK.md, point 5).
+    static ON_COMPUTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // SAFETY: `this` is a list of ours; its kind is set at creation.
+    if unsafe { (*this.cast::<List>()).kind } == COMPUTE_LIST {
+        ON_COMPUTE.fetch_add(1, Relaxed);
+    }
+    if all % 500_000 == 0 {
+        tracing::info!(all, on_compute_lists = ON_COMPUTE.load(Relaxed), "dispatches recorded");
+    }
 }
+/// `D3D12_COMMAND_LIST_TYPE_COMPUTE`.
+const COMPUTE_LIST: u32 = 2;
 #[cfg(not(windows))]
-extern "system" fn dispatch(_: This) {
-    count_dispatch();
+extern "system" fn dispatch(this: This) {
+    count_dispatch(this);
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

@@ -27,6 +27,8 @@ pub(super) struct Spans {
     ticks_per_ms: f64,
     next: usize,
     sums: Sums,
+    /// Which slots hold a submission of a compute queue of the title's.
+    compute: Vec<bool>,
     feed: Option<Feed>,
 }
 
@@ -43,13 +45,16 @@ struct Sums {
     /// Ticks of the longest one, and the last one's end.
     longest: u64,
     last: u64,
+    /// Of `busy`: the submissions of the title's compute queues, which
+    /// bounds what a host compute queue could overlap.
+    compute: u64,
 }
 
 impl Sums {
     /// A submission that ran from `start` to `end` (card ticks), after those
     /// before it. The start's stamp may be of before the last one's end: the
     /// part before that end is the last one's.
-    fn add(&mut self, start: u64, end: u64) {
+    fn add(&mut self, start: u64, end: u64, compute: bool) {
         if start == 0 || end < start {
             return;
         }
@@ -60,6 +65,7 @@ impl Sums {
         }
         self.count += 1;
         self.busy += took;
+        self.compute += if compute { took } else { 0 };
         self.longest = self.longest.max(took);
         self.last = end.max(self.last);
     }
@@ -135,6 +141,16 @@ pub(super) fn sent() {
     }
 }
 
+thread_local! {
+    /// What this thread sends is a compute queue's.
+    static COMPUTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Told by the line before it sends a submission of the title's.
+pub(crate) fn from_compute_queue(yes: bool) {
+    COMPUTE.set(yes);
+}
+
 static SPANS_MADE: Mutex<Option<Option<Spans>>> = Mutex::new(None);
 
 impl Host {
@@ -170,7 +186,8 @@ impl Host {
             }
             feed.stamps[i] = [phases[0], phases[1], phases[2], crate::timeline::ticks(), 0];
         }
-        spans.sums.add(start, end);
+        spans.sums.add(start, end, spans.compute[i]);
+        spans.compute[i] = COMPUTE.get();
         Some([spans.lists[2 * i].clone(), spans.lists[2 * i + 1].clone()])
     }
 
@@ -261,6 +278,7 @@ impl Host {
                 ticks_per_ms: freq as f64 / 1000.0,
                 next: 0,
                 sums: Sums::default(),
+                compute: vec![false; SPANS],
             })
         }
     }
@@ -363,6 +381,7 @@ pub(super) fn line(frames: f64) {
         busy_ms = crate::two(ms(s.busy)),
         idle_ms = crate::two(ms(s.between)),
         longest_ms = crate::two(s.longest as f64 / spans.ticks_per_ms),
+        compute_ms = crate::two(ms(s.compute)),
         "card"
     );
 }
@@ -374,19 +393,20 @@ mod tests {
     #[test]
     fn submissions_add_up_without_counting_anything_twice() {
         let mut s = Sums::default();
-        s.add(100, 150);
-        s.add(140, 200); // began before the last one ended
-        s.add(260, 270);
+        s.add(100, 150, false);
+        s.add(140, 200, false); // began before the last one ended
+        s.add(260, 270, true);
         assert_eq!(
             (s.count, s.busy, s.between, s.longest, s.last),
             (3, 110, 60, 50, 270)
         );
+        assert_eq!(s.compute, 10, "the compute queue's one");
         // Never written, or nonsense: nothing.
-        s.add(0, 0);
-        s.add(300, 290);
+        s.add(0, 0, false);
+        s.add(300, 290, false);
         assert_eq!(s.count, 3);
         // Whole inside the last one.
-        s.add(265, 268);
+        s.add(265, 268, false);
         assert_eq!((s.count, s.busy, s.between), (4, 110, 60));
     }
 }

@@ -222,6 +222,9 @@ struct Um {
     map2: Map2,
     unmap2: Unmap2,
     ram: u32,
+    /// The PC's memory the CPU does not cache, for title memory mapped
+    /// write-combined (`VICTORY_TITLE_WC_RAM=1`).
+    ram_combined: Option<u32>,
     vram: Option<(u32, u64)>,
     anchor: u64,
     state: Mutex<State>,
@@ -478,6 +481,16 @@ fn symbol<T: Copy>(library: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
     Some(unsafe { std::mem::transmute_copy(&at) })
 }
 
+/// The memory type of the PC's memory that is write-combined for the CPU:
+/// host visible and coherent, neither cached nor the card's own. The card
+/// reads it without asking the CPU's caches.
+fn combined_ram(memory: &MemoryProperties) -> Option<u32> {
+    memory.kinds[..memory.types as usize]
+        .iter()
+        .position(|k| k.flags == HOST_VISIBLE | HOST_COHERENT)
+        .map(|i| i as u32)
+}
+
 fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
     let kinds = &memory.kinds[..memory.types as usize];
     let kind = kinds
@@ -519,7 +532,19 @@ fn title_room(reached: u64, least_mb: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod title_room_tests {
-    use super::title_room;
+    use super::{MemoryProperties, combined_ram, title_room};
+
+    #[test]
+    fn write_combined_ram_is_the_uncached_host_type() {
+        let mut m: MemoryProperties = unsafe { std::mem::zeroed() };
+        m.types = 3;
+        m.kinds[0].flags = super::DEVICE_LOCAL | super::HOST_VISIBLE | super::HOST_COHERENT;
+        m.kinds[1].flags = super::HOST_VISIBLE | super::HOST_COHERENT | super::HOST_CACHED;
+        m.kinds[2].flags = super::HOST_VISIBLE | super::HOST_COHERENT;
+        assert_eq!(combined_ram(&m), Some(2));
+        m.types = 2;
+        assert_eq!(combined_ram(&m), None);
+    }
 
     #[test]
     fn the_least_is_one_gib_unless_set() {
@@ -591,6 +616,9 @@ fn load() -> Option<Um> {
         .iter()
         .position(|k| k.flags == HOST_VISIBLE | HOST_COHERENT | HOST_CACHED)? as u32;
     let vram = card_memory(&memory);
+    let ram_combined = combined_ram(&memory).filter(|_| {
+        std::env::var_os("VICTORY_TITLE_WC_RAM").is_some_and(|v| v == "1")
+    });
 
     let priority = 1.0f32;
     let queue = QueueCreateInfo {
@@ -626,6 +654,7 @@ fn load() -> Option<Um> {
         map2,
         unmap2,
         ram,
+        ram_combined,
         vram,
         anchor: 0,
         state: Mutex::new(State {
@@ -699,8 +728,17 @@ impl Um {
         if combined && let Some((memory, window)) = self.card_memory(bytes) {
             return Some((memory, window, true));
         }
+        if combined && let Some((memory, window)) = self.combined_in_ram(bytes) {
+            return Some((memory, window, false));
+        }
         self.memory_of(bytes, self.ram)
             .map(|(memory, window)| (memory, window, false))
+    }
+
+    fn combined_in_ram(&self, bytes: u64) -> Option<(u64, usize)> {
+        let got = self.memory_of(bytes, self.ram_combined?)?;
+        tracing::info!(mb = bytes >> 20, "unified memory: write-combined title memory in the PC's memory, uncached");
+        Some(got)
     }
 
     fn card_memory(&self, bytes: u64) -> Option<(u64, usize)> {
@@ -888,12 +926,20 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
         return None;
     }
     let bytes = pool.bytes;
-    let (memory, window) = um.card_memory(bytes)?;
+    let (memory, window, vram) = match um.card_memory(bytes) {
+        Some((memory, window)) => (memory, window, true),
+        None => {
+            let (memory, window) = um.combined_in_ram(bytes)?;
+            (memory, window, false)
+        }
+    };
     let old = std::mem::replace(&mut pool.memory, memory);
-    pool.vram = true;
+    pool.vram = vram;
     drop(state);
-    STATS[0].fetch_sub(bytes, Ordering::Relaxed);
-    STATS[1].fetch_add(bytes, Ordering::Relaxed);
+    if vram {
+        STATS[0].fetch_sub(bytes, Ordering::Relaxed);
+        STATS[1].fetch_add(bytes, Ordering::Relaxed);
+    }
     let closed = lazy::pool_closing(id as usize);
     unsafe { (um.free)(um.device, old, std::ptr::null()) };
     drop(closed);
@@ -901,7 +947,8 @@ pub fn pool_to_card(id: u32) -> Option<usize> {
     tracing::info!(
         id,
         mb = bytes >> 20,
-        "unified memory: a pool of physical pages moved to the card before its first use, the title maps it write-combined"
+        vram,
+        "unified memory: a pool of physical pages remade before its first use, the title maps it write-combined"
     );
     Some(window)
 }
