@@ -1198,6 +1198,8 @@ pub(crate) struct HostTexture {
     flags: u32,
     piece: Option<crate::pool::Piece>,
     leaving_alone: std::sync::atomic::AtomicBool,
+    /// Made in the PC's memory, the card having no room ([`textures_in_pc`]).
+    in_pc: bool,
 }
 
 /// What a host copy was filled with last.
@@ -2542,6 +2544,7 @@ pub(crate) fn let_go_idle() {
                 gone(host, at, 2);
             }
         }
+        back_to_card(age);
     } else if !quiet(open && keep.room == 0) {
         let found: Vec<usize> = {
             let members = sweep_members();
@@ -2830,6 +2833,10 @@ impl HostTexture {
         let piece = crate::pool::piece_of(&texture);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        let in_pc = in_pc_memory(&texture);
+        if in_pc {
+            IN_PC_ALIVE.fetch_add(1, Relaxed);
+        }
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
@@ -2843,6 +2850,7 @@ impl HostTexture {
             flags,
             piece,
             leaving_alone: Default::default(),
+            in_pc,
         }
     }
 }
@@ -2853,6 +2861,9 @@ impl Drop for HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        if self.in_pc {
+            IN_PC_ALIVE.fetch_sub(1, Relaxed);
+        }
         if self.leaving_alone.load(Relaxed) {
             LEAVING_ALONE.fetch_sub(self.bytes, Relaxed);
         }
@@ -2957,8 +2968,7 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
 /// memory, which the card reads over the bus: slower to sample, not missing,
 /// and nothing added to a card near its limit. After foxhound's switch.
 ///
-/// shortcut: such a copy stays there until the idle sweep lets it go; move
-/// them back once there is room (foxhound's `back_to_card`) if frames suffer.
+/// Such a copy goes back once there is room ([`back_to_card`]).
 #[cfg(windows)]
 fn textures_in_pc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2969,6 +2979,91 @@ fn textures_in_pc() -> bool {
 /// and not a share: the title's own memory is already most of it (11.8 GB of
 /// a 15.8 GB budget on a PC with 32 GB), past foxhound's three quarters.
 const PC_MARGIN: u64 = 768 << 20;
+
+/// `VICTORY_HOLES_FIRST=0`: such a texture goes to the PC's memory at once.
+#[cfg(windows)]
+fn holes_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HOLES_FIRST").is_none_or(|v| v != "0"))
+}
+
+/// Host textures in the PC's memory now.
+#[cfg(windows)]
+static IN_PC_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+pub(crate) fn in_pc_alive() -> u64 {
+    IN_PC_ALIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a texture of ours lies in the PC's memory (pool L0 of a custom
+/// heap, as [`host_texture_in`] makes them there).
+#[cfg(windows)]
+fn in_pc_memory(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut heap = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: a live resource; a reserved one says no.
+    unsafe { texture.GetHeapProperties(Some(&mut heap), None) }.is_ok()
+        && heap.Type == D3D12_HEAP_TYPE_CUSTOM
+        && heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L0
+}
+
+/// Copies made in the PC's memory stayed there for good, sampled over the
+/// bus. While the card is well under its line (the sweep's own "room for
+/// everything", under 80 % of the budget), those idle for 2 s are let go, at
+/// most 64 MiB a look and four looks a second; the next use makes them again,
+/// on the card. From foxhound's `back_to_card` (RAZDA4A-XEN has none).
+/// `VICTORY_TEXTURES_BACK=0`: they stay.
+#[cfg(windows)]
+fn back_to_card(age: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    const IDLE_MS: u64 = 2_000;
+    const MOST: u64 = 64 << 20;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static BACK: AtomicU64 = AtomicU64::new(0);
+    if IN_PC_ALIVE.load(Relaxed) == 0
+        || !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURES_BACK").is_none_or(|v| v != "0"))
+    {
+        return;
+    }
+    let now = crate::host::now_ms();
+    if now < NEXT.load(Relaxed) {
+        return;
+    }
+    NEXT.store(now + 250, Relaxed);
+    let found: Vec<usize> = sweep_members()
+        .iter()
+        .copied()
+        .filter(|&at| {
+            // SAFETY: as in `take_idle`.
+            let r = unsafe { &*(at as *const Resource) };
+            let used = r.host.used.load(Relaxed);
+            used != 0
+                && crate::host::long_ago(used, IDLE_MS, IDLE_FRAMES)
+                && r.host
+                    .made
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|(host, _)| host.in_pc)
+        })
+        .collect();
+    let mut bytes = 0;
+    for at in found {
+        if bytes >= MOST {
+            break;
+        }
+        if let Some(host) = take_idle(at, IDLE_MS, age, &mut 0) {
+            bytes += host.bytes;
+            let n = BACK.fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(so_far = n, "textures in the PC's memory let go, to be made again on the card (VICTORY_TEXTURES_BACK=0: they stay)");
+            }
+            crate::host::retire(host);
+        }
+    }
+}
 
 /// Whether a texture may go to the PC's memory now: `memory` as
 /// [`crate::host::Host::video_memory`] gives it.
@@ -3104,8 +3199,11 @@ fn host_texture_in(
     };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
-    // in no texel).
-    if !pc
+    // in no texel). One bound for the PC's memory for want of room takes a
+    // gap of the blocks there are, if one fits: that adds nothing to the card,
+    // whose use counts the gaps already (some 1 GiB of them with 14,000
+    // textures in the PC's memory, 2026-12-01).
+    if (!pc || holes_first())
         && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
@@ -3116,7 +3214,7 @@ fn host_texture_in(
                 &host.device,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32),
-                grow,
+                grow && !pc,
             )
         }
     {
@@ -3523,6 +3621,64 @@ fn hand_out_at(
 #[cfg(windows)]
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The host bytes of the textures the host GPU renders to or writes, and
+/// what of them lies over one another in title memory: the most that sharing
+/// the card's memory between them (RAZDA4A-XEN's `pool2.rs`) could give back.
+#[cfg(windows)]
+pub(crate) fn targets_shared() -> [u64; 2] {
+    let all = textures();
+    let mut spans: Vec<(u64, u64, u64)> = all
+        .iter()
+        .filter_map(|&at| {
+            // SAFETY: a texture leaves the table before it is freed, under
+            // the lock held here.
+            let r = unsafe { &*(at as *const Resource) };
+            if fills(&r.desc) {
+                return None;
+            }
+            // Not waited for: this is only counted.
+            let made = r.host.made.try_lock().ok()?;
+            let bytes = made.as_ref()?.0.bytes;
+            // A layout we cannot size takes what the host gives it.
+            let size = footprint(&r.desc).map_or(bytes, |f| f.size);
+            let address = r.data() as u64;
+            Some((address, address.saturating_add(size), bytes))
+        })
+        .collect();
+    drop(all);
+    overlapping(&mut spans)
+}
+
+/// Of `(start, end, bytes)`: the bytes in all, and those beyond the biggest of
+/// each run of spans that overlap.
+#[cfg(any(windows, test))]
+fn overlapping(spans: &mut [(u64, u64, u64)]) -> [u64; 2] {
+    spans.sort_unstable();
+    let (mut all, mut kept, mut end, mut biggest) = (0, 0, 0, 0);
+    for &(from, to, bytes) in spans.iter() {
+        if from >= end {
+            kept += biggest;
+            biggest = 0;
+        }
+        end = end.max(to);
+        biggest = biggest.max(bytes);
+        all += bytes;
+    }
+    [all, all - kept - biggest]
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::overlapping;
+
+    #[test]
+    fn runs_of_overlapping_spans_keep_their_biggest() {
+        assert_eq!(overlapping(&mut []), [0, 0]);
+        let mut spans = [(100, 200, 7), (0, 10, 5), (5, 20, 3), (15, 30, 4), (200, 300, 1)];
+        assert_eq!(overlapping(&mut spans), [20, 7]);
+    }
+}
 
 #[cfg(windows)]
 pub(crate) struct Placed(usize);

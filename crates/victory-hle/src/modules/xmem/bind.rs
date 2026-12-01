@@ -5,15 +5,60 @@ enum Mode {
     Open,
     Replace,
     Close,
+    /// Nothing to do: the address has no page and gets none, or has the very
+    /// page it is to get.
     Empty,
 }
 
 fn mode(physical: &Physical, op: &Op) -> Mode {
-    match (physical.views.contains_key(&op.at), op.slice.is_some()) {
-        (true, true) => Mode::Replace,
-        (true, false) => Mode::Close,
-        (false, true) => Mode::Open,
-        (false, false) => Mode::Empty,
+    match (physical.views.get(&op.at), &op.slice) {
+        // Unmapped and mapped again, the title's threads waiting, to show
+        // what it showed (RAZDA4A-XEN 3d5e949).
+        (Some(a), Some(b)) if skip_same() && same_page(a, b) => Mode::Empty,
+        (Some(_), Some(_)) => Mode::Replace,
+        (Some(_), None) => Mode::Close,
+        (None, Some(_)) => Mode::Open,
+        (None, None) => Mode::Empty,
+    }
+}
+
+fn same_page(a: &Slice, b: &Slice) -> bool {
+    Arc::ptr_eq(&a.section, &b.section) && a.index == b.index
+}
+
+/// `VICTORY_REMAP_SAME_SKIP=0`: such pages are mapped again, as before.
+fn skip_same() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REMAP_SAME_SKIP").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+mod same_page_tests {
+    use super::*;
+
+    #[test]
+    fn the_same_page_is_the_same_section_and_index() {
+        let section = || {
+            Arc::new(Section {
+                handle: std::ptr::null_mut(),
+                um: u32::MAX,
+                pages: 2,
+                home: Mutex::new(Home {
+                    window: 0,
+                    settled: true,
+                }),
+            })
+        };
+        let (a, b) = (section(), section());
+        let page = |section: &Arc<Section>, index| Slice {
+            section: section.clone(),
+            index,
+        };
+        assert!(same_page(&page(&a, 1), &page(&a, 1)));
+        assert!(!same_page(&page(&a, 1), &page(&a, 0)));
+        assert!(!same_page(&page(&a, 1), &page(&b, 1)));
+        // Not sections of the host's: they are not given back.
+        std::mem::forget((a, b));
     }
 }
 

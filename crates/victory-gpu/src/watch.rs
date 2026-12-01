@@ -2664,6 +2664,7 @@ pub fn stream_completed(at: usize, len: usize) {
         return;
     }
     writing(at, len);
+    crate::texture::note_arrival(at, len);
     crate::inplace::texture_write(at, len, "storage");
 }
 
@@ -2799,6 +2800,7 @@ pub fn title_memory_remapping() -> Remapping {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::texture::note_arrival(at, len);
     crate::texback::remapped(at, len);
     open(
         &mut title_memory_changed(at, len),

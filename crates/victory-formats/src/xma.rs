@@ -205,9 +205,13 @@ struct Bits<'a> {
 }
 
 impl Bits<'_> {
+    #[inline]
     fn peek32(&self) -> u32 {
-        let mut v = 0u64;
         let byte = self.pos / 8;
+        if let Some(Ok(chunk)) = self.data.get(byte..byte + 8).map(<[u8; 8]>::try_from) {
+            return (u64::from_be_bytes(chunk) << (self.pos % 8) >> 32) as u32;
+        }
+        let mut v = 0u64;
         for i in 0..5 {
             v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
         }
@@ -243,23 +247,40 @@ impl Bits<'_> {
 /// A prefix code built like FFmpeg's `ff_vlc_init_from_lengths`: codes are
 /// handed out in table order, each the next free one of its length.
 struct Vlc {
+    /// By the next [`FAST`] bits: symbol and length of the code there, length
+    /// 0 for a longer one (RAZDA4A-XEN 3d5e949).
+    fast: Box<[(i32, u8); 1 << FAST]>,
     /// Left-aligned code, length, symbol; sorted by code.
     codes: Vec<(u32, u8, i32)>,
 }
+
+const FAST: u32 = 10;
 
 impl Vlc {
     fn new(entries: impl Iterator<Item = (i32, u8)>) -> Vlc {
         let mut code = 0u64;
         let mut codes = Vec::new();
+        let mut fast = Box::new([(0, 0); 1 << FAST]);
         for (symbol, len) in entries {
             codes.push((code as u32, len, symbol));
+            if (1..=FAST).contains(&u32::from(len)) {
+                let first = (code >> (32 - FAST)) as usize;
+                for entry in fast.iter_mut().skip(first).take(1 << (FAST - u32::from(len))) {
+                    *entry = (symbol, len);
+                }
+            }
             code += 1 << (32 - len);
         }
-        Vlc { codes }
+        Vlc { fast, codes }
     }
 
     fn read(&self, bits: &mut Bits) -> i32 {
         let v = bits.peek32();
+        let (symbol, len) = self.fast[(v >> (32 - FAST)) as usize];
+        if len != 0 {
+            bits.pos += usize::from(len);
+            return symbol;
+        }
         let i = self.codes.partition_point(|c| c.0 <= v) - 1;
         let (_, len, symbol) = self.codes[i];
         bits.pos += len as usize;
@@ -1868,6 +1889,34 @@ mod tests {
                 best.1
             );
             assert!(errors == 0 && snr > 40.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod vlc_tests {
+    use super::{Bits, Vlc};
+
+    #[test]
+    fn short_and_long_codes_read_back() {
+        // Lengths 1 to 14, and a last one of 14 that closes the code: both
+        // sides of the fast table.
+        let lengths = (1..=14u8).chain([14]);
+        let vlc = Vlc::new(lengths.enumerate().map(|(s, l)| (s as i32 - 3, l)));
+        for &(code, len, symbol) in &vlc.codes {
+            // The code, then ones; short data takes the byte by byte look.
+            let word = code | u32::MAX >> len;
+            for size in [4, 16] {
+                let mut data = word.to_be_bytes().to_vec();
+                data.resize(size, 0xff);
+                let mut bits = Bits {
+                    data: &data,
+                    pos: 0,
+                    end: size * 8,
+                };
+                assert_eq!(vlc.read(&mut bits), symbol, "code {code:#x} of {len}");
+                assert_eq!(bits.pos, usize::from(len));
+            }
         }
     }
 }

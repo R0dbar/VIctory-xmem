@@ -19,6 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -274,6 +275,9 @@ pub(crate) extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeCo
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     xma.voices = (0..counts[4]).map(|_| Mutex::new(None)).collect();
+    xma.enabled = (0..xma.voices.len().div_ceil(64))
+        .map(|_| AtomicU64::new(0))
+        .collect();
     S_OK
 }
 
@@ -357,12 +361,17 @@ struct Xma {
     /// so a command for one voice never waits for others to decode (the
     /// title sends them from its time-critical mixer thread).
     voices: Vec<Mutex<Option<Voice>>>,
+    /// A bit per context that is enabled, changed under its voice's lock:
+    /// the decoder passes the others by without locking each (RAZDA4A-XEN
+    /// 3d5e949).
+    enabled: Vec<AtomicU64>,
 }
 
 impl Xma {
     const EMPTY: Xma = Xma {
         array: 0,
         voices: Vec::new(),
+        enabled: Vec::new(),
     };
 }
 
@@ -439,6 +448,7 @@ impl Xma {
                 ended_ms: None,
             },
         });
+        self.enabled[index as usize / 64].fetch_or(1 << (index % 64), Ordering::Release);
         drop(slot);
         wake_decoder();
     }
@@ -447,9 +457,12 @@ impl Xma {
         let Some(context) = self.context(index) else {
             return;
         };
-        let Some(voice) = lock(&self.voices[index as usize]).take() else {
+        let mut slot = lock(&self.voices[index as usize]);
+        let Some(voice) = slot.take() else {
             return;
         };
+        self.enabled[index as usize / 64].fetch_and(!(1 << (index % 64)), Ordering::Release);
+        drop(slot);
         let t = &voice.trace;
         tracing::debug!(
             index,
@@ -496,13 +509,18 @@ impl Xma {
     fn pump(&self) {
         let start = Instant::now();
         let mut active = 0;
-        for index in 0..self.voices.len() as u32 {
-            if let (Some(context), Some(voice)) = (
-                self.context(index),
-                &mut *lock(&self.voices[index as usize]),
-            ) {
-                pump(context, voice);
-                active += 1;
+        for (word, bits) in self.enabled.iter().enumerate() {
+            let mut bits = bits.load(Ordering::Acquire);
+            while bits != 0 {
+                let index = word as u32 * 64 + bits.trailing_zeros();
+                bits &= bits - 1;
+                if let (Some(context), Some(voice)) = (
+                    self.context(index),
+                    &mut *lock(&self.voices[index as usize]),
+                ) {
+                    pump(context, voice);
+                    active += 1;
+                }
             }
         }
         let took = start.elapsed();

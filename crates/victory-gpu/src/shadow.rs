@@ -98,6 +98,47 @@ struct Card {
     on_card: bool,
 }
 
+/// The most bytes of copies' card sides, and how full (percent of the
+/// budget) the card may be for one more to go there. A card of 8 GB (budget up
+/// to 8.5 GB) takes an eighth of its budget, 512 to 768 MiB, up to 92 %
+/// (RAZDA4A-XEN's 8 GB tier); a bigger one 4 GiB up to 97 %.
+/// `VICTORY_CARD_BUFFERS_MB` and `VICTORY_CARD_BUFFERS_PERCENT` say others.
+fn card_side_limit(budget: Option<u64>) -> (u64, u64) {
+    static SET: std::sync::OnceLock<[Option<u64>; 2]> = std::sync::OnceLock::new();
+    let set = SET.get_or_init(|| {
+        ["VICTORY_CARD_BUFFERS_MB", "VICTORY_CARD_BUFFERS_PERCENT"]
+            .map(|name| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()))
+    });
+    card_side_limit_of(budget, *set)
+}
+
+fn card_side_limit_of(budget: Option<u64>, [mb, percent]: [Option<u64>; 2]) -> (u64, u64) {
+    let (most, full) = match budget {
+        Some(budget) if budget <= 8704 << 20 => ((budget / 8).clamp(512 << 20, 768 << 20), 92),
+        _ => (4 << 30, 97),
+    };
+    (
+        mb.map_or(most, |mb| mb.min(1 << 20) << 20),
+        percent.map_or(full, |p| p.clamp(50, 97)),
+    )
+}
+
+#[cfg(test)]
+mod card_side_tests {
+    use super::card_side_limit_of;
+
+    #[test]
+    fn an_8_gb_card_takes_less() {
+        let none = [None, None];
+        assert_eq!(card_side_limit_of(Some(8 << 30), none), (768 << 20, 92));
+        assert_eq!(card_side_limit_of(Some(3 << 30), none), (512 << 20, 92));
+        assert_eq!(card_side_limit_of(Some(12 << 30), none), (4 << 30, 97));
+        assert_eq!(card_side_limit_of(None, none), (4 << 30, 97));
+        let set = [Some(100), Some(200)];
+        assert_eq!(card_side_limit_of(Some(8 << 30), set), (100 << 20, 97));
+    }
+}
+
 /// Bytes alive of the sides shaders see that are in the card's own memory:
 /// of buffers' copies, and of memory by address (the structures rays are
 /// traced through).
@@ -1981,12 +2022,11 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
     let host = host()?;
     // At most so much on the card's own memory, and while it has room; past
-    // that the side shaders see is in the PC's memory.
-    let most = 4294967296;
+    // that the side shaders see is in the PC's memory ([`card_side_limit`]).
     let size = len.next_multiple_of(1 << 16);
-    let room = host
-        .video_memory()
-        .is_none_or(|[budget, used, ..]| used + size < budget / 100 * 97);
+    let memory = host.video_memory();
+    let (most, percent) = card_side_limit(memory.map(|[budget, ..]| budget));
+    let room = memory.is_none_or(|[budget, used, ..]| used + size < budget / 100 * percent);
     let (staging, data) = host.shared_buffer(size)?;
     let on_card = if room && TWO_SIDED_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size <= most {
         host.uav_buffer(size).or_else(|| {

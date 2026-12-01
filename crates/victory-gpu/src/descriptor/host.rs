@@ -967,6 +967,72 @@ impl Queued {
     }
 }
 
+/// `VICTORY_TEXQ_AGING=1`: the queue is taken in [`four_to_one`]'s order.
+fn aging() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXQ_AGING").is_some_and(|v| v == "1"))
+}
+
+/// RAZDA4A-XEN's order (b24f9da): of each five, the three newest slots never
+/// looked at, the newest of those looked at before, and the oldest of one of
+/// the two in turn, so that none waits forever. A kind that ran out gives its
+/// turn to the other. Both lists come oldest write first.
+fn four_to_one(
+    again: Vec<(u64, u32, u64)>,
+    fresh: Vec<(u64, u32, u64)>,
+    count: usize,
+) -> Vec<(u32, u64)> {
+    let mut again = std::collections::VecDeque::from(again);
+    let mut fresh = std::collections::VecDeque::from(fresh);
+    let mut order = Vec::with_capacity(count);
+    let mut old_fresh = true;
+    while order.len() < count {
+        let turn = order.len() % 5;
+        let next = if turn < 3 {
+            fresh.pop_back().or_else(|| again.pop_back())
+        } else if turn == 3 {
+            again.pop_back().or_else(|| fresh.pop_back())
+        } else {
+            let (first, second) = if old_fresh {
+                (&mut fresh, &mut again)
+            } else {
+                (&mut again, &mut fresh)
+            };
+            old_fresh = !old_fresh;
+            first.pop_front().or_else(|| second.pop_front())
+        };
+        let Some((_, index, write)) = next else {
+            break;
+        };
+        order.push((index, write));
+    }
+    order
+}
+
+#[cfg(test)]
+mod aging_tests {
+    use super::four_to_one;
+
+    #[test]
+    fn of_five_three_new_one_again_one_old() {
+        let slots = |from: u32, n: u32| {
+            (from..from + n)
+                .map(|i| (0, i, u64::from(i)))
+                .collect::<Vec<_>>()
+        };
+        let order = four_to_one(slots(100, 4), slots(0, 10), 10);
+        let indexes: Vec<u32> = order.iter().map(|&(i, _)| i).collect();
+        assert_eq!(indexes, [9, 8, 7, 103, 0, 6, 5, 4, 102, 100]);
+        // Everything comes out once, and no more than is there.
+        let mut all: Vec<u32> = four_to_one(slots(100, 4), slots(0, 3), 50)
+            .iter()
+            .map(|&(i, _)| i)
+            .collect();
+        all.sort_unstable();
+        assert_eq!(all, [0, 1, 2, 100, 101, 102, 103]);
+    }
+}
+
 /// Slots due of a [`TextureQueue`], of those looked at before and of the
 /// others: the frame each was written in, the slot and its write's number.
 type Due = [Vec<(u64, u32, u64)>; 2];
@@ -1075,6 +1141,9 @@ impl TextureQueue {
         again.sort_unstable_by_key(|v| v.2);
         fresh.sort_unstable_by_key(|v| v.2);
         let count = max.min(again.len() + fresh.len());
+        if aging() {
+            return four_to_one(again, fresh, count);
+        }
         let mut newest = again.is_empty() || frame & 2 == 0;
         let mut retry = frame & 1 == 0;
         let mut fresh = fresh.into_iter();

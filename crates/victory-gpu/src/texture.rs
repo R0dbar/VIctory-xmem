@@ -85,6 +85,63 @@ pub(crate) struct Staging {
     expected: std::sync::atomic::AtomicU64,
 }
 
+/// Per 64 KiB of title addresses (folded onto the table), how often pages were
+/// mapped or a file read ended there: a partly mapped texture is read again as
+/// soon as its sum moves. From RAZDA4A-XEN (b24f9da, fbdc407).
+static ARRIVALS: [std::sync::atomic::AtomicU32; ARRIVAL_BUCKETS] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; ARRIVAL_BUCKETS];
+const ARRIVAL_BUCKETS: usize = 4096;
+
+fn buckets(at: usize, len: usize) -> impl Iterator<Item = usize> {
+    let first = at >> 16;
+    let end = at.saturating_add(len).div_ceil(1 << 16);
+    let n = if len == 0 { 0 } else { (end - first).min(ARRIVAL_BUCKETS) };
+    (first..first + n).map(|b| b % ARRIVAL_BUCKETS)
+}
+
+pub(crate) fn note_arrival(at: usize, len: usize) {
+    for b in buckets(at, len) {
+        ARRIVALS[b].fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn arrivals(at: usize, len: usize) -> u64 {
+    buckets(at, len)
+        .map(|b| u64::from(ARRIVALS[b].load(std::sync::atomic::Ordering::Acquire)))
+        .sum()
+}
+
+/// How many frames a partly mapped texture waits to be read again when nothing
+/// told of an arrival (`VICTORY_PARTIAL_MIP_FRAMES`, 15), and whether arrivals
+/// are heeded (`VICTORY_MIP_ARRIVAL=0`: not; with 30 frames, as before).
+fn partial_wait() -> (u64, bool) {
+    static WAIT: std::sync::OnceLock<(u64, bool)> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| {
+        let frames = std::env::var("VICTORY_PARTIAL_MIP_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(15, |f| f.clamp(1, 60));
+        let heed = std::env::var_os("VICTORY_MIP_ARRIVAL").is_none_or(|v| v != "0");
+        (frames, heed)
+    })
+}
+
+#[cfg(test)]
+mod arrival_tests {
+    use super::{arrivals, note_arrival};
+
+    #[test]
+    fn an_arrival_moves_the_sum_of_what_it_touches_only() {
+        // Addresses no other test names.
+        let at = 0x7_1234 << 16;
+        let (near, far) = (arrivals(at, 3 << 16), arrivals(at + (100 << 16), 1 << 16));
+        note_arrival(at + (2 << 16) + 5, 10);
+        assert_eq!(arrivals(at, 3 << 16), near + 1);
+        assert_eq!(arrivals(at + (100 << 16), 1 << 16), far);
+        assert_eq!(arrivals(at, 0), 0);
+    }
+}
+
 /// What a texture's staging buffer holds: the hash of the memory detiled
 /// (memory not watched), or the write-watch asking it was detiled after.
 #[derive(Default)]
@@ -95,6 +152,8 @@ struct Last {
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
+    /// [`arrivals`] of its memory at that read.
+    arrived: u64,
     levels: Vec<Level>,
 }
 
@@ -1281,14 +1340,21 @@ impl Staging {
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
             // is there; nothing at all mapped changes nothing.
-            // shortcut: read again at most every 30 frames (reading around
-            // unmapped pages is slow, and nothing tells us when pages
-            // arrive): a mip that streams in shows up to 30 frames late.
+            // Read again when pages arrived there ([`note_arrival`]), else
+            // after some frames: reading around unmapped pages is slow, and
+            // not every way memory fills is told of.
             let frame = crate::frame::current();
-            if last.partial.is_some_and(|at| frame < at + 30) {
+            let (wait, heed) = partial_wait();
+            let (wait, now) = if heed {
+                (wait, arrivals(start, size))
+            } else {
+                (30, 0)
+            };
+            if now == last.arrived && last.partial.is_some_and(|at| frame < at + wait) {
                 return 0;
             }
             last.partial = Some(frame);
+            last.arrived = now;
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
@@ -1302,7 +1368,7 @@ impl Staging {
                 }
                 last.hash = Some(hash);
                 last.print = print_of(read, Some(hash)).0;
-                self.detile(read);
+                self.detile_kept(read, hash);
                 true
             });
             #[cfg(feature = "diagnostics")]
@@ -1327,7 +1393,7 @@ impl Staging {
                 last.hash = Some(hash);
                 last.print = print_of(tiled, Some(hash)).0;
                 found_blind();
-                self.detile(tiled);
+                self.detile_kept(tiled, hash);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
@@ -1350,7 +1416,7 @@ impl Staging {
         last.hash = Some(hash);
         last.print = print_of(tiled, Some(hash)).0;
         found_blind();
-        self.detile(tiled);
+        self.detile_kept(tiled, hash);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
@@ -1373,6 +1439,50 @@ impl Staging {
             if !self.detile_part(tiled, i, footprint, rows) {
                 return;
             }
+        }
+    }
+
+    /// [`Staging::detile`] of memory whose digest is `hash`, taken from
+    /// [`Detiled`] when the same bytes were detiled the same way before (the
+    /// title moves streamed textures to other addresses).
+    fn detile_kept(&self, tiled: &[u8], hash: Digest) {
+        let most = detiled_most();
+        if most == 0 || self.bytes > DETILED_MOST_ONE {
+            return self.detile(tiled);
+        }
+        let key = (hash.0, self.bytes, self.footprints.len(), self.part(0));
+        // SAFETY: the mapped staging buffer, cached memory of the PC's
+        // ([`crate::host::Host::texture_staging`]); refreshes of one staging
+        // buffer run one at a time (`last`).
+        let staging = unsafe { std::slice::from_raw_parts_mut(self.data, self.bytes as usize) };
+        let kept = DETILED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key, &self.layout);
+        if let Some(linear) = kept {
+            staging.copy_from_slice(&linear);
+            self.dirty_levels
+                .store(u32::MAX, std::sync::atomic::Ordering::Release);
+            self.dirty.store(true, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        // Memory that does not detile is not kept: what the buffer holds
+        // then is not what these bytes give.
+        let whole = self
+            .footprints
+            .iter()
+            .zip(&self.rows)
+            .enumerate()
+            .all(|(i, (footprint, &rows))| self.detile_part(tiled, i, footprint, rows));
+        self.dirty_levels
+            .store(u32::MAX, std::sync::atomic::Ordering::Release);
+        self.dirty.store(true, std::sync::atomic::Ordering::Release);
+        if whole {
+            let linear = std::sync::Arc::<[u8]>::from(&*staging);
+            DETILED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(key, self.layout.clone(), linear, most);
         }
     }
 
@@ -1405,6 +1515,83 @@ impl Staging {
         }
         true
     }
+}
+
+/// What tells one detiled result from another: the digest of the tiled
+/// bytes, the staging buffer's size and parts, and which part comes first.
+type DetiledKey = (u128, u64, usize, (u32, u32));
+
+/// A staging buffer bigger than this is not kept.
+const DETILED_MOST_ONE: u64 = 512 << 10;
+
+/// Detiled textures kept for reuse, oldest out first (RAZDA4A-XEN b24f9da).
+#[derive(Default)]
+struct Detiled {
+    kept: std::collections::BTreeMap<
+        DetiledKey,
+        (victory_formats::texture::Layout, std::sync::Arc<[u8]>),
+    >,
+    order: std::collections::VecDeque<DetiledKey>,
+    bytes: u64,
+}
+
+impl Detiled {
+    const fn new() -> Detiled {
+        Detiled {
+            kept: std::collections::BTreeMap::new(),
+            order: std::collections::VecDeque::new(),
+            bytes: 0,
+        }
+    }
+
+    fn get(
+        &self,
+        key: &DetiledKey,
+        layout: &victory_formats::texture::Layout,
+    ) -> Option<std::sync::Arc<[u8]>> {
+        self.kept
+            .get(key)
+            .filter(|(of, _)| of == layout)
+            .map(|(_, linear)| linear.clone())
+    }
+
+    fn put(
+        &mut self,
+        key: DetiledKey,
+        layout: victory_formats::texture::Layout,
+        linear: std::sync::Arc<[u8]>,
+        most: u64,
+    ) {
+        let size = linear.len() as u64;
+        if size > most || self.kept.contains_key(&key) {
+            return;
+        }
+        while self.bytes + size > most {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, gone)) = self.kept.remove(&old) {
+                self.bytes -= gone.len() as u64;
+            }
+        }
+        self.bytes += size;
+        self.order.push_back(key);
+        self.kept.insert(key, (layout, linear));
+    }
+}
+
+static DETILED: Mutex<Detiled> = Mutex::new(Detiled::new());
+
+/// `VICTORY_DETILE_CACHE_MB`: the most bytes [`Detiled`] keeps (unset or 0:
+/// none are kept).
+fn detiled_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_DETILE_CACHE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |mb| mb.min(1024) << 20)
+    })
 }
 
 /// Lets go of a title texture's staging buffer (lists that recorded an

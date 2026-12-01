@@ -1028,11 +1028,6 @@ pub(crate) extern "system" fn XMemMapPhysicalPages(
         (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
-    let mut physical = physical();
-    if let Some(costed) = &mut costed {
-        costed.waited = costed.started.elapsed().as_nanos() as u64;
-    }
-    let _changing = victory_gpu::title_memory_remapping();
     if base % PAGE != 0 || n == 0 {
         tracing::warn!(
             address = format_args!("{base:#x}"),
@@ -1041,6 +1036,11 @@ pub(crate) extern "system" fn XMemMapPhysicalPages(
         );
         return std::ptr::null_mut();
     }
+    let mut physical = physical();
+    if let Some(costed) = &mut costed {
+        costed.waited = costed.started.elapsed().as_nanos() as u64;
+    }
+    let _changing = victory_gpu::title_memory_remapping();
     let ops = match &pages {
         Some(numbers) => {
             let table = page_table();

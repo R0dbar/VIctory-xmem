@@ -2197,6 +2197,9 @@ struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
+    /// Upload buffers of [`HostList::upload`], with where each is mapped and
+    /// its size: back to [`UPLOADS`] once nothing of the list names them.
+    pooled: Vec<(ID3D12Resource, usize, u64)>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -2294,8 +2297,90 @@ impl Deferred {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
-        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        let held = self.uploads.len() + self.pooled.len();
+        ALIVE[6].fetch_sub(held as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        if !self.pooled.is_empty() {
+            // These hold the buffers too, and fields drop only after this:
+            // with them alive every buffer would look in use (RAZDA4A-XEN
+            // 3d5e949).
+            self.copies.clear();
+            self.kept.clear();
+            self.backs.clear();
+            give_uploads(std::mem::take(&mut self.pooled));
+        }
+    }
+}
+
+/// Upload buffers no list holds ([`HostList::upload`]), with where each is
+/// mapped. A new one per copy was a committed resource of vkd3d's each time.
+static UPLOADS: Mutex<Spare<(ID3D12Resource, usize)>> = Mutex::new(Spare::new());
+
+/// A buffer bigger than this is made for its copy and freed.
+const UPLOAD_MOST_ONE: u64 = 32 << 20;
+
+/// The most bytes [`UPLOADS`] keeps (`VICTORY_UPLOAD_POOL_MB`, 256; 0: none).
+fn uploads_kept() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_UPLOAD_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(256 << 20, |mb| mb.min(4096) << 20)
+    })
+}
+
+/// The size a pooled buffer for `size` bytes has: a power of two from 64 KiB
+/// to 1 MiB, then whole MiB, so that sizes meet again.
+fn upload_class(size: u64) -> u64 {
+    let size = size.max(64 << 10);
+    if size <= 1 << 20 {
+        size.next_power_of_two()
+    } else {
+        size.next_multiple_of(1 << 20)
+    }
+}
+
+fn give_uploads(buffers: Vec<(ID3D12Resource, usize, u64)>) {
+    let most = uploads_kept();
+    let mut freed = Vec::new();
+    {
+        let mut pool = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        for (buffer, data, size) in buffers {
+            // Held elsewhere too: not ours to hand to another list.
+            if size > UPLOAD_MOST_ONE || references(&buffer) != 1 {
+                freed.push(buffer);
+            } else if let Some((buffer, _)) = pool.give((buffer, data), size, most) {
+                freed.push(buffer);
+            }
+        }
+        // What stayed unused for ten seconds goes.
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = now_ms();
+        let last = LAST.load(Ordering::Relaxed);
+        if now >= last + 10_000
+            && LAST
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            freed.extend(pool.trim().into_iter().map(|((buffer, _), _)| buffer));
+        }
+    }
+    // Freed outside the lock.
+    drop(freed);
+}
+
+#[cfg(test)]
+mod upload_pool_tests {
+    use super::upload_class;
+
+    #[test]
+    fn sizes_meet_in_classes() {
+        assert_eq!(upload_class(1), 64 << 10);
+        assert_eq!(upload_class(100_000), 128 << 10);
+        assert_eq!(upload_class(1 << 20), 1 << 20);
+        assert_eq!(upload_class((1 << 20) + 1), 2 << 20);
+        assert_eq!(upload_class(5 << 20), 5 << 20);
     }
 }
 
@@ -3239,6 +3324,45 @@ fn relay_worker() {
     }
 }
 
+/// With the unified memory line, every ten seconds: what holds the card's
+/// memory, and how many upload buffers were made since the last such line.
+fn vram_line() {
+    static MADE_BEFORE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(host) = host() else { return };
+    let [budget, used, shared_budget, shared] = host.video_memory().unwrap_or_default();
+    let [all, filled] = [
+        crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed),
+        crate::resource::KINDS[1].load(Ordering::Relaxed),
+    ];
+    let [buffers, structures] = crate::shadow::vram_breakdown();
+    let made = MADE[2].load(Ordering::Relaxed);
+    let mb = |b: u64| b >> 20;
+    let [targets, shareable] = crate::resource::targets_shared();
+    tracing::info!(
+        "vram MB: targets {}, of them over one another in title memory {}",
+        mb(targets),
+        mb(shareable),
+    );
+    tracing::info!(
+        "vram MB: {} of {} used; title {}, textures filled {} (of them in the PC's memory {} copies), \
+         targets and others {}, texture blocks {} with {} free, buffer copies {}, structures {}; \
+         shared {} of {}; upload buffers made: {}",
+        mb(used),
+        mb(budget),
+        mb(crate::um::panel_counts().1),
+        mb(filled),
+        crate::resource::in_pc_alive(),
+        mb(all.saturating_sub(filled)),
+        crate::pool::memory()[0],
+        mb(crate::pool::texture_room()),
+        mb(buffers),
+        mb(structures),
+        mb(shared),
+        mb(shared_budget),
+        made - MADE_BEFORE.swap(made, Ordering::Relaxed),
+    );
+}
+
 /// For the frame-rate line, with [`Flight`]: what the line of flights did
 /// per frame since the last one.
 fn late_line(frames: f64) {
@@ -3326,6 +3450,7 @@ fn late_line(frames: f64) {
             bytes >> 20,
             crate::descriptor::host::STALE[3].load(Ordering::Relaxed)
         );
+        vram_line();
     }
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
@@ -5451,6 +5576,7 @@ impl HostList {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
+                && deferred.pooled.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -5646,14 +5772,29 @@ impl HostList {
         self.deferred().writes.push((dst as usize, what, bytes));
     }
 
-    /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// A mapped upload buffer of at least `size` bytes, alive until the list
+    /// is reset; one of an earlier list's where there is one ([`UPLOADS`]),
+    /// so what it holds is not zeros.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        let (buffer, data) = host.shared_buffer(size)?;
-        name(&buffer, || format!("list upload {size:#x}"));
-        self.deferred().hold_upload(buffer.clone(), size);
+        let size = if uploads_kept() == 0 || size > UPLOAD_MOST_ONE {
+            size
+        } else {
+            upload_class(size)
+        };
+        let kept = UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).take(size);
+        let (buffer, data) = match kept {
+            Some((buffer, data)) => (buffer, data as *mut u8),
+            None => {
+                let (buffer, data) = host.shared_buffer(size)?;
+                name(&buffer, || format!("list upload {size:#x}"));
+                (buffer, data)
+            }
+        };
+        let mut deferred = self.deferred();
+        ALIVE[6].fetch_add(1, Ordering::Relaxed);
+        ALIVE[7].fetch_add(size, Ordering::Relaxed);
+        deferred.upload_bytes += size;
+        deferred.pooled.push((buffer.clone(), data as usize, size));
         Some((buffer, data))
     }
 

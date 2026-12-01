@@ -495,6 +495,18 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
     Some((kind as u32, title_room(reached, least.as_deref())))
 }
 
+/// The biggest block of title memory that goes to the card
+/// (`VICTORY_TITLE_VRAM_SECTION_MB`, 1,024).
+fn section_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_TITLE_VRAM_SECTION_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(1 << 30, |mb| mb.min(1 << 20) << 20)
+    })
+}
+
 /// The VRAM the title's own memory may take: what the card has beyond what is
 /// kept for the host, and at least 1 GiB, or `VICTORY_TITLE_VRAM_MB` of it
 /// (a card of 8 GB gets only that least; lower leaves more to the host).
@@ -693,6 +705,11 @@ impl Um {
 
     fn card_memory(&self, bytes: u64) -> Option<(u64, usize)> {
         let (kind, room) = self.vram?;
+        // One huge block would take the room many small ones the card reads
+        // would use: the title's 2,199 MiB one is read by the CPU (M3).
+        if bytes > section_most() {
+            return None;
+        }
         if LIVE_VRAM.load(Ordering::Relaxed).saturating_add(bytes) > room {
             static LEFT: AtomicU64 = AtomicU64::new(0);
             let times = LEFT.fetch_add(1, Ordering::Relaxed) + 1;
