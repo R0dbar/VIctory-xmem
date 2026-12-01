@@ -2879,3 +2879,12 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
         );
     });
 }
+
+#[test]
+fn v_cubesc_f32_reads_subnormal_coordinates_as_zero() {
+    // v_cubesc_f32 v0, v1, v2, v3 (VOP3 opcode 0x145)
+    let shader = build_valu_cs(&vop3(0x145, 0, vgpr(1), vgpr(2), vgpr(3)));
+    run_cases(&shader, &[[1, 0, 0, 0]], |backend, _, _, got| {
+        assert_eq!(got, 0, "{backend}: v_cubesc_f32(subnormal, 0, 0) = {got:#010x}");
+    });
+}
