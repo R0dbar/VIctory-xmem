@@ -3519,7 +3519,9 @@ impl State {
         // makes room again: so the slots are still looked at (the pass
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
-        let mut room = crate::resource::room(memory);
+        // (Room on the card, or in the PC's memory for want of it:
+        // `resource::pc_room`.)
+        let mut room = crate::resource::room(memory) || crate::resource::pc_room(memory);
         if let Some(m) = &mut measure {
             m.full = !room;
         }
@@ -4172,7 +4174,8 @@ impl State {
             since_asked += bytes;
             if room && since_asked >= 32 << 20 {
                 since_asked = 0;
-                room = crate::resource::room(crate::host::host().and_then(|h| h.video_memory()));
+                let memory = crate::host::host().and_then(|h| h.video_memory());
+                room = crate::resource::room(memory) || crate::resource::pc_room(memory);
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);

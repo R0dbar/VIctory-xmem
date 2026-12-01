@@ -2952,6 +2952,54 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
+/// `VICTORY_TEXTURES_IN_PC` (on unless `=0`): while the card has no room
+/// ([`room`]), a host copy of a texture the title fills is made in the PC's
+/// memory, which the card reads over the bus: slower to sample, not missing,
+/// and nothing added to a card near its limit. After foxhound's switch.
+///
+/// shortcut: such a copy stays there until the idle sweep lets it go; move
+/// them back once there is room (foxhound's `back_to_card`) if frames suffer.
+#[cfg(windows)]
+fn textures_in_pc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURES_IN_PC").is_none_or(|v| v != "0"))
+}
+
+/// The share of the PC's memory the card may use that is left free. A margin
+/// and not a share: the title's own memory is already most of it (11.8 GB of
+/// a 15.8 GB budget on a PC with 32 GB), past foxhound's three quarters.
+const PC_MARGIN: u64 = 768 << 20;
+
+/// Whether a texture may go to the PC's memory now: `memory` as
+/// [`crate::host::Host::video_memory`] gives it.
+fn pc_has_room(memory: Option<[u64; 4]>) -> bool {
+    memory.is_some_and(|[_, _, budget, used]| used.saturating_add(PC_MARGIN) < budget)
+}
+
+/// [`textures_in_pc`] and the PC's memory has room.
+#[cfg(windows)]
+pub(crate) fn pc_room(memory: Option<[u64; 4]>) -> bool {
+    textures_in_pc() && pc_has_room(memory)
+}
+
+/// Host textures made in the PC's memory since the start.
+#[cfg(windows)]
+static IN_PC_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+mod pc_room_tests {
+    use super::{PC_MARGIN, pc_has_room};
+
+    #[test]
+    fn the_pc_keeps_a_margin() {
+        let of = |used| pc_has_room(Some([0, 0, 16 << 30, used]));
+        assert!(of(14 << 30));
+        assert!(!of((16 << 30) - PC_MARGIN));
+        assert!(!of(17 << 30));
+        assert!(!pc_has_room(None));
+    }
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags.
 #[cfg(windows)]
@@ -3032,14 +3080,33 @@ fn host_texture_in(
         }
         value
     });
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
+    // Without room on the card, a texture only shaders read goes to the PC's
+    // memory ([`textures_in_pc`]).
+    let pc = !reserved
+        && fills(desc)
+        && clear_value.is_none()
+        && d.flags == 0
+        && textures_in_pc()
+        && !room_lately()
+        && pc_has_room(host.video_memory());
+    let heap = if pc {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        }
+    } else {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        }
     };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
-    if fills(desc)
+    if !pc
+        && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
@@ -3061,7 +3128,8 @@ fn host_texture_in(
         });
         return Some(t);
     }
-    if !grow {
+    // (`!grow`: no block may be made; the PC's memory adds none to the card.)
+    if !grow && !pc {
         return None;
     }
     let mut texture: Option<ID3D12Resource> = None;
@@ -3110,6 +3178,12 @@ fn host_texture_in(
     {
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
         texture = None;
+    }
+    if pc && texture.is_some() {
+        let n = IN_PC_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() || n.is_multiple_of(5000) {
+            tracing::info!(so_far = n, "textures made in the PC's memory, the card having no room (VICTORY_TEXTURES_IN_PC=0: they wait)");
+        }
     }
     if let Some(t) = &texture {
         crate::host::name(t, || {
