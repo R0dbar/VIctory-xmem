@@ -23,3 +23,13 @@ VICTORY_TITLE_WC_RAM=1
 VICTORY_VRAM_BUDGET_MB=14000
 # Sin VICTORY_TITLE_VRAM_MB: es un mínimo, y esta tarjeta ya da al juego 4.080 MB (16 GB menos los 12
 # que guarda para el host, um.rs).
+#
+# Fallos de imagen (docs/PLAN-ESTABILIDAD.md, sección 4). Quitar la línea si algo empeora.
+# Cuadrados de colores y estampados, números, maquillaje o tatuajes que faltan: la copia del juego a
+# una textura llega también a las vistas colocadas sobre ella (3741148). El log tenía las dos pistas
+# ("a placed texture lies where..." y "HERO LEAD") y 277 horneados de decoración con fuentes desfasadas.
+VICTORY_PLACED_COPIED=1
+# Texturas que llegan tarde: los bloques que se vacían sueltan también las texturas en uso (17df586;
+# en una RX 9070 XT a 1440p, bloques devueltos 1 -> 17). El log: solo 6-10 devueltos y 8 reutilizados
+# por falta de sitio.
+VICTORY_POOL_MOVE=1
