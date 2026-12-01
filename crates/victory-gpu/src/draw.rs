@@ -2690,8 +2690,9 @@ impl State {
                     h.index(table)
                         .is_some_and(|i| u64::from(i) + u64::from(n) <= u64::from(h.count()))
                 }) && let Some(copy) = self.beside(list, table, n, &[])
+                    && let Some(offset) = self.scan(list, c, group, table, Some(copy), compute)
                 {
-                    made.push((group.slot, self.scan(list, c, group, table, copy, compute)));
+                    made.push((group.slot, offset));
                     continue;
                 }
                 once!(
