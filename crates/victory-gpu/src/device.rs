@@ -353,7 +353,8 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// object `out` names and draws with it; on failure it goes without that
 /// pipeline, silently. The calls fail as they always did, with `out` null,
 /// and the first ones log the description's words and what its first word
-/// points at. Its compute sibling, 0x218, is `pipeline::create_native_compute`.
+/// points at. Its compute sibling, 0x218, is made here too when
+/// `VICTORY_NATIVE_COMPUTE=1` (the programs `VICTORY_NATIVE_COMPUTE_ONLY` lists).
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
@@ -814,7 +815,7 @@ static FUNCTIONS: Table<160> = {
     f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = pipeline::create_native_compute as *const (); // 0x218
+    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238

@@ -525,36 +525,6 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     Ok(out)
 }
 
-/// A container of the compute program the console's device method 0x218
-/// takes in pieces: the pipeline registers, the code and the program
-/// metadata of [`fspx_program`]'s layout, put back as an `FSPX` in an `ACCC`
-/// part.
-pub fn fspx_container(registers: &[u8], code: &[u8], metadata: &[u8]) -> Vec<u8> {
-    let entries = [
-        (FSPX_PACKET, registers),
-        (FSPX_CODE, code),
-        (FSPX_METADATA, metadata),
-    ];
-    let mut table = Vec::new();
-    let mut data = Vec::new();
-    let start = FSPX_HEADER + 16 * entries.len();
-    for (kind, bytes) in entries {
-        let at = (start + data.len()) as u32;
-        for word in [kind, at, bytes.len() as u32, 0] {
-            table.extend_from_slice(&word.to_le_bytes());
-        }
-        data.extend_from_slice(bytes);
-        data.resize(data.len().next_multiple_of(4), 0);
-    }
-    let mut part = b"FSPX".to_vec();
-    for word in [FSPX_VERSION, entries.len() as u32, (start + data.len()) as u32] {
-        part.extend_from_slice(&word.to_le_bytes());
-    }
-    part.extend(table);
-    part.extend(data);
-    crate::dxbc::build(&[(crate::FourCC::ACCC, &part)])
-}
-
 thread_local! {
     static HEAP_PREV: std::cell::RefCell<Option<(usize, String, (bool, bool))>> = const { std::cell::RefCell::new(None) };
 }
@@ -2116,92 +2086,6 @@ fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Device method 0x218's pieces, put back together, read as the compute
-    /// program they describe.
-    #[test]
-    fn method_0x218_pieces_make_a_compute_program() {
-        let mut registers = [0u8; 0x1c];
-        for (i, n) in [8u16, 4, 1].into_iter().enumerate() {
-            registers[0x0c + 2 * i..0x0e + 2 * i].copy_from_slice(&n.to_le_bytes());
-        }
-        registers[0x14] = 3; // RSRC1: 4 VGPR granules
-        registers[0x18] = 6 << 1; // RSRC2: 6 user SGPRs
-        let code = [0x00, 0x00, 0x81, 0xbf, 0x00, 0x00, 0x81, 0xbf]; // s_endpgm x2
-        let mut metadata = Vec::new();
-        for word in [0x403u32, 0, 2, 0, 0] {
-            metadata.extend_from_slice(&word.to_le_bytes());
-        }
-        metadata.extend_from_slice(&[0x40, 4, 1, 0]);
-        // Root constants (a CBV, root type 0) from user dword 5, root slot 1;
-        // the record's 4 is a descriptor's dword count: one constant (s5), as
-        // the 6 user SGPRs end there.
-        let mut constants = [0u8; FSPX_RECORD];
-        constants[0] = 0x41;
-        constants[4] = 2;
-        constants[12..16].copy_from_slice(&0x1f6u32.to_le_bytes());
-        constants[20..23].copy_from_slice(&[4, 5, 1]);
-        metadata.extend_from_slice(&constants);
-        let container = fspx_container(&registers, &code, &metadata);
-        let c = crate::Container::parse(&container).unwrap();
-        let found = native_programs(c.part(crate::FourCC::ACCC).unwrap().data).unwrap();
-        assert_eq!(found.len(), 1);
-        let p = &found[0];
-        assert_eq!(p.stage, HwStage::Cs);
-        assert!(p.wave64);
-        assert_eq!(p.vgprs, 16);
-        assert_eq!(p.code, code);
-        assert!(matches!(&p.io, StageIo::Cs(io) if io.threads == [8, 4, 1]));
-        assert_eq!(p.layout.len(), 1);
-        let rp = &p.layout[0];
-        assert_eq!((rp.root, rp.sgprs, rp.user_data, rp.slot), (RootType::Constants, 1, 5, 1));
-        assert!(p.used.is_empty(), "root constants have no descriptor");
-    }
-
-    /// The compute programs a run dumped (`VICTORY_NATIVE_PSO_DUMP`: device
-    /// method 0x218, folders `218_*`) through the translator: how many
-    /// translate, and why the others do not. Skipped unless
-    /// `VICTORY_NATIVE_PSO` names that folder.
-    #[test]
-    fn dumped_method_0x218_programs_translate() {
-        let Some(dir) = std::env::var_os("VICTORY_NATIVE_PSO") else {
-            return;
-        };
-        let mut why = std::collections::BTreeMap::<String, usize>::new();
-        let mut done = 0;
-        for entry in std::fs::read_dir(dir).unwrap().flatten() {
-            if !entry.file_name().to_string_lossy().starts_with("218_") {
-                continue;
-            }
-            let files: Vec<_> = std::fs::read_dir(entry.path()).unwrap().flatten().collect();
-            let piece = |prefix: &str| {
-                let f = files.iter().find(|f| f.file_name().to_string_lossy().starts_with(prefix))?;
-                std::fs::read(f.path()).ok()
-            };
-            let (Some(r), Some(c), Some(m)) = (piece("w1_"), piece("w5_"), piece("w7_")) else {
-                *why.entry("pieces missing".into()).or_default() += 1;
-                continue;
-            };
-            match crate::emit::translate(&fspx_container(&r, &c, &m)) {
-                Ok(_) => done += 1,
-                Err(e) => {
-                    let reason = match e {
-                        ShaderError::Unsupported { what, .. } => format!("unsupported: {what}"),
-                        ShaderError::Isa { reason, .. } => format!("isa: {reason}"),
-                        other => other.to_string(),
-                    };
-                    *why.entry(reason).or_default() += 1;
-                }
-            }
-        }
-        let failed: usize = why.values().sum();
-        eprintln!("method 0x218 programs: {done} translate, {failed} do not");
-        let mut why: Vec<_> = why.into_iter().collect();
-        why.sort_by(|a, b| b.1.cmp(&a.1));
-        for (reason, n) in why {
-            eprintln!("{n:6}  {reason}");
-        }
-    }
 
     const VS_CODE: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
     const PS_CODE: [u8; 4] = [9, 10, 11, 12];

@@ -929,107 +929,6 @@ pub(crate) extern "system" fn create_compute_x(
     create_compute(this, desc, iid, out)
 }
 
-/// Device method 0x218's description: a compute pipeline of native code in
-/// pieces (`victory_shader::native::fspx_container`), each an address and a
-/// size. The rest (two pointers and a 64-bit hash) is not read.
-#[repr(C)]
-pub(crate) struct NativeComputeHead {
-    root: This,
-    registers: Bytecode,
-    hash: Bytecode,
-    code: Bytecode,
-    metadata: Bytecode,
-}
-
-/// `VICTORY_NATIVE_COMPUTE`: which native compute pipelines that translate
-/// are made, by comma-separated hex prefixes of their shader hash (as
-/// logged), e.g. `0,1,2,3,4,5,6,7` for about half. Unset (or `none`), none:
-/// the method fails as it always did. Not every one by default: with all of
-/// them the picture went grey (one translates wrongly; not found yet), while
-/// that half showed better light than none.
-fn native_compute_wanted(hash: &str) -> bool {
-    static SPEC: OnceLock<Option<String>> = OnceLock::new();
-    wanted_by(
-        SPEC.get_or_init(|| std::env::var("VICTORY_NATIVE_COMPUTE").ok())
-            .as_deref(),
-        hash,
-    )
-}
-
-fn wanted_by(spec: Option<&str>, hash: &str) -> bool {
-    spec.is_some_and(|spec| {
-        spec.split(',')
-            .map(|p| p.trim().to_ascii_lowercase())
-            .any(|p| !p.is_empty() && p != "none" && hash.starts_with(&p))
-    })
-}
-
-/// Device method 0x218 `(desc, iid, out)`: a compute pipeline made of native
-/// code, made only when its program translates. Refused (`E_NOTIMPL`, as the
-/// method always answered) otherwise: the title has another way for some of
-/// these (its loading screen stayed black when one was made and its
-/// dispatches were left out).
-/// shortcut: a program that does not translate is tried again at every run
-/// (a few ms each, at the title's start); mark those in the cache if that shows.
-pub(crate) extern "system" fn create_native_compute(
-    _: This,
-    desc: *const NativeComputeHead,
-    iid: *const Iid,
-    out: *mut This,
-) -> HRESULT {
-    // SAFETY: the title passes a description (null is tolerated).
-    let Some(desc) = (unsafe { desc.as_ref() }) else {
-        return E_INVALIDARG;
-    };
-    let piece = |b: &Bytecode| {
-        // SAFETY: the title passes `size` bytes at each address.
-        (!b.code.is_null() && b.size != 0)
-            .then(|| unsafe { std::slice::from_raw_parts(b.code, b.size) })
-    };
-    let (Some(registers), Some(code), Some(metadata)) = (
-        piece(&desc.registers),
-        piece(&desc.code),
-        piece(&desc.metadata),
-    ) else {
-        return E_INVALIDARG;
-    };
-    let container = victory_shader::native::fspx_container(registers, code, metadata);
-    let hash = blake3::hash(&container).to_hex();
-    let refused = if !native_compute_wanted(&hash) {
-        Some(2)
-    } else {
-        #[cfg(windows)]
-        let translates = crate::shader_cache::host_shader(&container).is_ok();
-        #[cfg(not(windows))]
-        let translates = true;
-        (!translates).then_some(1)
-    };
-    static COUNTS: [std::sync::atomic::AtomicU32; 3] =
-        [const { std::sync::atomic::AtomicU32::new(0) }; 3];
-    let counted = |i: usize| COUNTS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let n = counted(refused.unwrap_or(0));
-    if n.is_power_of_two() {
-        let [made, untranslated, left_out] =
-            COUNTS.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed));
-        tracing::info!(made, untranslated, left_out, "native compute pipelines (device method 0x218; VICTORY_NATIVE_COMPUTE leaves some out)");
-    }
-    if refused.is_some() {
-        if !out.is_null() {
-            // SAFETY: the title's out pointer.
-            unsafe { *out = std::ptr::null() };
-        }
-        return object::E_NOTIMPL;
-    }
-    tracing::debug!(hash = &hash[..16], "native compute pipeline made");
-    hand_out(
-        vec![shader("compute", &container)],
-        #[cfg(windows)]
-        None,
-        iid,
-        out,
-    )
-}
-
 /// A pipeline described as a stream: its size and the subobjects, each a
 /// type then its data, padded to 8 bytes.
 #[repr(C)]
@@ -1185,16 +1084,6 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn native_compute_switch_picks_by_hash_prefix() {
-        let wanted = super::wanted_by;
-        assert!(!wanted(None, "a3f0"), "unset: none");
-        assert!(!wanted(Some("none"), "a3f0"));
-        assert!(!wanted(Some(""), "a3f0"));
-        assert!(wanted(Some("0,1, A"), "a3f0"));
-        assert!(!wanted(Some("0,1,b"), "a3f0"));
-        assert!(wanted(Some("a3"), "a3f0") && !wanted(Some("a4"), "a3f0"));
-    }
 
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
