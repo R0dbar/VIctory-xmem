@@ -36,7 +36,8 @@ const MODE_HIDDEN: u8 = 0;
 const MODE_FULL: u8 = 1;
 const MODE_COMPACT: u8 = 2;
 
-const FULL_SIZE: (u32, u32) = (576, 212);
+// Wide enough for the longest values (the card's name, "6456 direct / 0 ...") and labels.
+const FULL_SIZE: (u32, u32) = (792, 212);
 const COMPACT_SIZE: (u32, u32) = (324, 52);
 const MARGIN_LEFT: i32 = 12;
 const MARGIN_TOP: i32 = 10;
@@ -578,8 +579,8 @@ impl GdiSurface {
     }
 
     fn kv(&self, x: i32, y: i32, col_w: i32, label: &str, val: &str, col: COLORREF) {
-        let val_x = x + 68;
-        self.text(self.font_reg, x + 3, y, 64, label, COL_DIM);
+        let val_x = x + 84;
+        self.text(self.font_reg, x + 3, y, 80, label, COL_DIM);
         self.text(
             self.font_reg,
             val_x,
@@ -675,7 +676,7 @@ impl GdiSurface {
 
         let top_y = 40;
         let row_h = 12;
-        let col_w = 182;
+        let col_w = 255;
         let c1 = 9;
         let c2 = c1 + col_w + 6;
         let c3 = c2 + col_w + 6;
