@@ -854,19 +854,55 @@ pub(crate) fn release_heap(named: &[AtomicU32]) {
     }
 }
 
+/// Since the last line: nanoseconds in [`round`], and the slots it told for
+/// the audit's sake (not for a write of the title's).
+static ROUND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The slots of a heap told again in each required round, written or not, so
+/// that a write the journal missed is found ([`AUDIT`];
+/// `VICTORY_RECORDS_AUDIT=<slots>`, 256 to [`AUDIT`]). At [`AUDIT`] they were
+/// half of all slots told (89,000 of 179,000 a frame). Fewer take longer to go
+/// round a heap, and resting view slots longer to be given away.
+fn audit() -> u32 {
+    static SET: OnceLock<u32> = OnceLock::new();
+    *SET.get_or_init(|| audit_of(std::env::var("VICTORY_RECORDS_AUDIT").ok().as_deref()))
+}
+
+fn audit_of(set: Option<&str>) -> u32 {
+    set.and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(AUDIT, |v| v.clamp(256, AUDIT))
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::{AUDIT, audit_of};
+
+    #[test]
+    fn the_audit_stays_between_its_limits() {
+        assert_eq!(audit_of(None), AUDIT);
+        assert_eq!(audit_of(Some("2048")), 2048);
+        assert_eq!(audit_of(Some("1")), 256);
+        assert_eq!(audit_of(Some("999999")), AUDIT);
+        assert_eq!(audit_of(Some("junk")), AUDIT);
+    }
+}
+
 pub(crate) fn round(required: bool) {
     let c = canon();
     let mut all = 0u64;
+    let mut audited = 0u64;
     let mut sweep = 0u32;
+    let began = std::time::Instant::now();
     crate::descriptor::title_view_heaps(|heap| {
         let (start, count) = (heap.start, heap.count());
         let mut runs = crate::port_descriptors::take(start).unwrap_or_default();
         if required && count != 0 {
             let first = heap.audited.load(Relaxed) % count;
-            let len = AUDIT.min(count - first);
+            let len = audit().min(count - first);
             heap.audited.store((first + len) % count, Relaxed);
             runs.push((first, len));
-            sweep += count.div_ceil(AUDIT) + 1;
+            audited += u64::from(len);
+            sweep += count.div_ceil(audit()) + 1;
         }
         all += runs.iter().map(|&(_, n)| u64::from(n)).sum::<u64>();
         const A_JOB: usize = 64;
@@ -882,6 +918,8 @@ pub(crate) fn round(required: bool) {
         });
     });
     STATS[TOLD].fetch_add(all, Relaxed);
+    ROUND[0].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    ROUND[1].fetch_add(audited, Relaxed);
     if required && sweep != 0 {
         let rest = 2 * sweep + 2;
         REST.store(rest, Relaxed);
@@ -955,6 +993,11 @@ pub(crate) fn line(frames: f64) {
         .iter()
         .map(|s| s.swap(0, Relaxed) as f64 / frames)
         .collect();
+    let [nanos, audited] = std::array::from_fn(|i| ROUND[i].swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "descriptor rounds: {:.2} ms a frame, {audited:.0} of the slots told for the audit",
+        nanos / 1e6
+    );
     let c = canon();
     let (held, free) = (
         c.next.load(Relaxed).min(SLOTS),
