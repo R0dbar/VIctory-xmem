@@ -63,7 +63,7 @@ El fallo nuestro: al fusionar quedó la forma del fork RDNA2 de dimensionar las 
 ### Prueba `trial5` (2026-11-30, puntos 1-4 juntos)
 
 `run.conf` (ignorado por git): `NATIVE=1`, `VICTORY_RENDER_SCALE=0.67`, `VICTORY_BVH_BUILDER=0`,
-`VICTORY_BVH_IN_PLACE=0`, `VICTORY_TEXTURE_MAX=1024`, `VICTORY_TITLE_VRAM_MB=384`,
+`VICTORY_BVH_IN_PLACE=0`, `VICTORY_TEXTURE_MAX=1024`, `VICTORY_TITLE_VRAM_MB=1024`,
 `VICTORY_AMBIENT=1.0`, `VICTORY_AMBIENT_FLOOR=0.1`. Enter automático; sin tocar el mando.
 
 | Métrica | Antes | `trial5` |
@@ -200,10 +200,26 @@ Capturas a resolución completa cada 15 s: caras con forma y piel correctas. Dud
 en lo visto a través del cristal con alambrada (refracción del juego o fallo del pase).
 **Es la configuración activa.**
 
+## Memoria unificada: M1-M4 (2026-12-01)
+
+Referencia de partida: `f1`, 57 ms/frame. Enlace de la tarjeta: PCIe 4.0 x8. Todas las pruebas
+aguantaron 302 s sin crash ni error.
+
+| Paso | Cambio | Resultado | Decisión |
+|---|---|---|---|
+| M1 | `VICTORY_TITLE_VRAM_MB` 384 / 1024 / 2048 | 57 / 50 / 49 ms; VRAM del título 144 / 854 / 854 MB | **1024 en `run.conf`** |
+| M2 | Texturas a la RAM si la VRAM está llena (`VICTORY_TEXTURES_IN_PC`) | 95.000 creadas en RAM; avisos "sin sitio" 514 -> 0; 50 ms | **Activo por defecto** |
+| M3 | `VICTORY_TITLE_VRAM_MB=3200` (bloque de 2.199 MB en VRAM) | 54 ms, preparación 6,8 ms (5,1), VRAM 8.162 MB sobresaturada | **Descartado:** la CPU lee ese bloque |
+| M4 | `VICTORY_RECORDS_AUDIT=2048` (por defecto 8192) | avisos 179.000 -> 115.000/frame; ronda 2,86 -> 2,41 ms; frame igual (50 ms); imágenes correctas | **Disponible, no activado** |
+
+- Pendiente: VRAM máxima 8.055-8.162 de 8.176 MB (margen mínimo); GTT hasta 14.802 de 15.962 MB.
+- Las copias de textura en RAM no vuelven a la VRAM cuando hay sitio (`back_to_card` de foxhound sin portar).
+- Texturas en espera: unas 26.000 en todas las pruebas; esperan a que el juego mapee su memoria.
+
 ### `run.conf` vigente (ignorado por git)
 
 `NATIVE=1`, `VICTORY_RENDER_SCALE=0.67`, `VICTORY_BVH_BUILDER=0`, `VICTORY_BVH_IN_PLACE=0`,
-`VICTORY_TEXTURE_MAX=1024`, `VICTORY_TITLE_VRAM_MB=384`, `VICTORY_AMBIENT=1.0`,
+`VICTORY_TEXTURE_MAX=1024`, `VICTORY_TITLE_VRAM_MB=1024`, `VICTORY_AMBIENT=1.0`,
 `VICTORY_AMBIENT_FLOOR=0.1` (sin `VRAM_BUDGET_MB` ni `RT_MISS`),
 `SDL_GAMECONTROLLER_IGNORE_DEVICES` y `SDL_JOYSTICK_IGNORE_DEVICES=0x046d/0xc260,0x2341/0x8036`.
 
