@@ -18,11 +18,14 @@ VICTORY_OUTPUT=1920x1080
 # más de 70 ms; con tope 19,7 con desviación 1,4 y 88 %. Las caídas que quedan son de CPU, en la
 # entrada al mundo y en los cortes de cinemática. La GPU va al 85 %: deja margen a las escenas pesadas.
 VICTORY_FRAME_INTERVAL_MS=50
-# Ray tracing encendido (lo normal en run.sh): la luz del propio juego, con la banda 0,7-1,5 que el
-# runtime pone por defecto contra el parpadeo. Ráfagas de 30 capturas en interior: sin parpadeo.
-# +5 ms/frame; VRAM y GTT como sin RT. Con BVH_BUILDER=0 vuelve la luz estimada.
-VICTORY_BVH_BUILDER=1
-VICTORY_BVH_IN_PLACE=1
+# Ray tracing apagado, por la regularidad de los 20 FPS: al cambiar de escena el RT construye las
+# estructuras de toda la geometría nueva. En el corte de cinemática, con RT, frames de 292-574 ms y
+# caídas a 6-9 FPS; sin RT, 157 ms como peor y nunca por debajo de 12,8. En toda la partida, variación
+# entre segundos 0,9 frente a 1,6-1,9. La imagen cambia poco (capturas comparadas: el RT asienta algo
+# más las sombras). =1 en las dos líneas para volver a la luz trazada (con la banda 0,7-1,5 contra el
+# parpadeo).
+VICTORY_BVH_BUILDER=0
+VICTORY_BVH_IN_PLACE=0
 # 0.8 (el valor del código): 1.0 ponía un velo gris en interiores; en exteriores no cambia nada.
 VICTORY_AMBIENT=0.8
 VICTORY_AMBIENT_FLOOR=0.1
