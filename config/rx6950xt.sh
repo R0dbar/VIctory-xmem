@@ -13,6 +13,11 @@ VICTORY_RENDER_SCALE=1
 # 1080p para aliviar la GPU: 37,9 ms/frame frente a 46,5 a 1440p (sin RT). La interfaz va en su plano
 # de 4K. 2560x1440 se ve bastante más nítido en el monitor de 1440p (costuras, texto, estampados).
 VICTORY_OUTPUT=1920x1080
+# Tope de 20 FPS (el juego también va a 20; por defecto 10 ms, sin límite en la práctica). 300 s a 1080p
+# con RT, por segundo: sin tope 26,7 FPS de media con desviación 6,2, 60 % de segundos sin frames de
+# más de 70 ms; con tope 19,7 con desviación 1,4 y 88 %. Las caídas que quedan son de CPU, en la
+# entrada al mundo y en los cortes de cinemática. La GPU va al 85 %: deja margen a las escenas pesadas.
+VICTORY_FRAME_INTERVAL_MS=50
 # Ray tracing encendido (lo normal en run.sh): la luz del propio juego, con la banda 0,7-1,5 que el
 # runtime pone por defecto contra el parpadeo. Ráfagas de 30 capturas en interior: sin parpadeo.
 # +5 ms/frame; VRAM y GTT como sin RT. Con BVH_BUILDER=0 vuelve la luz estimada.
