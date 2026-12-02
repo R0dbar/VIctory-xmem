@@ -35,6 +35,10 @@ VICTORY_TITLE_WC_RAM=1
 # presupuesto. Con 14.000 quedan unos 800 MB para que Hyprland fije su framebuffer (con 15.000 no
 # quedaba nada: el cuelgue -ENOMEM de docs/PLAN-ESTABILIDAD.md). Bajar si se usan más programas en la GPU.
 VICTORY_VRAM_BUDGET_MB=14000
+# Sin el nosam que run.sh pone a RADV (se quitó en la RX 6600 porque llenaba sus 8 GB): la memoria
+# interna de RADV pasa a la VRAM. Pico de GTT 14.489 y 14.867 MB en dos partidas, frente a 15.040-15.293
+# en siete con nosam; misma VRAM (13.572-13.761 MB) y mismo ritmo de frames.
+RADV_PERFTEST=
 # Límite que queda: la memoria compartida (GTT) llega a 15.077-15.293 de 15.594 MB en los cortes de
 # cinemática (ráfagas de 8,6 GB de texturas en 25 s). Arreglo con root: ttm.pages_limit=5242880 (20 GiB)
 # junto al ttm.page_pool_size=5242880 de GRUB_CMDLINE_LINUX_DEFAULT, grub-mkconfig y reiniciar.
