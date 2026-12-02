@@ -10,9 +10,9 @@
 # y fidelidad antes que FPS.
 NATIVE=1
 VICTORY_RENDER_SCALE=1
-# 1440p, como el monitor principal: mucho más nítido que 1080p escalado (costuras, texto, estampados).
-# 46,5 frente a 37,9 ms/frame; VRAM +250 MB; GTT igual. Los rótulos salen algo mayores (proporciones de 4K).
-VICTORY_OUTPUT=2560x1440
+# 1080p para aliviar la GPU: 37,9 ms/frame frente a 46,5 a 1440p (sin RT). La interfaz va en su plano
+# de 4K. 2560x1440 se ve bastante más nítido en el monitor de 1440p (costuras, texto, estampados).
+VICTORY_OUTPUT=1920x1080
 # Ray tracing encendido (lo normal en run.sh): la luz del propio juego, con la banda 0,7-1,5 que el
 # runtime pone por defecto contra el parpadeo. Ráfagas de 30 capturas en interior: sin parpadeo.
 # +5 ms/frame; VRAM y GTT como sin RT. Con BVH_BUILDER=0 vuelve la luz estimada.
